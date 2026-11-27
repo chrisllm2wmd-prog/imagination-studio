@@ -61,9 +61,19 @@ MASTER PROJECTS  (File > New master project)
   communication inside, and opens a blank canvas with pages. Save project writes all pages into
   Live work in progress. The same window lists your jobs, each with an Open button.
 
+REMOVE BACKGROUND (AI)  select a picture > left toolbar (frame + person icon), or Picture panel >
+  "Remove background (AI)". The AI finds the subject and removes everything else, on this PC
+  (nothing is uploaded). The first use downloads the 90 MB AI model once; after that it works offline.
+  Edge: Sharp (products, logos) / Natural (most photos) / Soft (hair, fur). "100% clean background"
+  makes every background pixel fully see-through. Touch up with the Keep and Remove brushes, check
+  the edges on white / black / pink, then click Remove background. Ctrl+Z undoes it.
+  It uses the graphics card when it can (Chrome / Edge), otherwise every CPU core: about 5-20 s a picture.
+  "Remove a colour" (Magic wand, W) still removes one plain colour.
+
 CROP TOOL (C) and SILHOUETTE MAKER
   Crop: draw round part of a picture, shape or text; the cut-out and the rest stay as separate
-  pictures. Smart edge snaps the cut to the subject. Silhouette maker (left toolbar): select a
+  pictures. Smart edge: loop loosely round a subject and the AI finds it, so the cut follows its
+  real edge. Silhouette maker (left toolbar): select a
   picture and pick one of nine silhouette styles, then darkness, ink and paper colours.
 
 AD WORKSPACE

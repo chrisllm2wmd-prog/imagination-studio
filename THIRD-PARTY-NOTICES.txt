@@ -11,6 +11,12 @@ JavaScript libraries (js/lib/)
   jsPDF 2.5.1            MIT licence   (c) James Hall and contributors
   svg2pdf.js             MIT licence   (c) yWorks GmbH, Vitaly Puzrin and contributors
 
+AI cut-out (ai/)
+  ONNX Runtime Web 1.22  MIT licence   (c) Microsoft Corporation
+  IS-Net (DIS) model     Apache Licence 2.0  (c) Xuebin Qin and the DIS authors
+                         ("isnet-general-use" weights as distributed by the rembg project, MIT,
+                         (c) Daniel Gatis; stored here with 16-bit weights, results unchanged)
+
 Fonts (fonts/)
   The bundled fonts come from the Google Fonts collection and are licensed under the SIL Open
   Font Licence 1.1 or the Apache Licence 2.0 (per font). They may be used in personal and

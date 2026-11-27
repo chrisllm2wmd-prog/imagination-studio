@@ -474,7 +474,7 @@ window.FONT_CATEGORY_ORDER=["Stencil & Military", "Distressed & Grunge", "Graffi
 /* js/version.js */
 /* Imagination Studio version. ALWAYS count up when something ships, and keep this the only place the number lives.
    3.x = the animation / GIF studio releases. */
-window.IMAGINATION_VERSION = '4.29.2 beta';
+window.IMAGINATION_VERSION = '4.30 beta';
 // always visible, bottom right of the editor
 document.addEventListener('DOMContentLoaded', () => {
   const sb = document.getElementById('statusbar');
@@ -627,6 +627,8 @@ document.addEventListener('DOMContentLoaded', () => {
     compare: 'M12 3v18M4 6h5v12H4z',
     merge: 'M5 4v6a4 4 0 004 4h6M19 4v6a4 4 0 01-4 4M12 14v6',
     mproject: 'M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2zM12 11v6M9 14h6',
+    cutout:
+      'M3 8V3h5M16 3h5v5M21 16v5h-5M8 21H3v-5M12 6.5a2.7 2.7 0 100 5.4 2.7 2.7 0 000-5.4zM6.8 18c.6-2.7 2.7-4.3 5.2-4.3s4.6 1.6 5.2 4.3',
     silhouette: 'M12 3.5a3.8 3.8 0 100 7.6 3.8 3.8 0 000-7.6zM4.5 20.5c0-4.6 3.4-7.4 7.5-7.4s7.5 2.8 7.5 7.4z',
     dots: 'M12 12m-1 0a1 1 0 102 0 1 1 0 10-2 0M12 5m-1 0a1 1 0 102 0 1 1 0 10-2 0M12 19m-1 0a1 1 0 102 0 1 1 0 10-2 0',
   };
@@ -6754,6 +6756,7 @@ document.addEventListener('DOMContentLoaded', () => {
     add('text');
     sep();
     add('image');
+    if (defs.cutout) add('cutout');
     add('wand');
     add('eraser');
     if (defs['crop:free']) add('crop:free', 'crop');
@@ -7421,6 +7424,805 @@ document.addEventListener('DOMContentLoaded', () => {
 })();
 
 ;
+/* js/cutout.js */
+/* Imagination Studio - AI cut-out: removes the background from a picture, and powers the Crop tool's Smart edge and the
+   Silhouette maker's Solid subject.
+   - The AI is IS-Net (general use, Apache-2.0) run by ONNX Runtime Web (MIT), all from ai/ on this PC: nothing is uploaded.
+     The model (90 MB, two parts) is only downloaded the first time a cut-out is made, then kept by the browser / offline copy.
+   - It runs on the graphics card (WebGPU) when the browser offers it, otherwise on the CPU in a background worker
+     (every core when the page is cross-origin isolated, as the local server makes it).
+   - The AI's 1024 x 1024 answer is snapped to the picture's real edges with a colour guided filter, then cleaned:
+     "100% clean" pushes the background to fully transparent and the subject to fully solid, leftover specks are removed,
+     and colour fringes from the old background are replaced with the subject's own colour.
+   - Keep / Remove brushes touch up anything the AI got wrong.
+   API: MS.cutout.open(img), MS.cutout.predict(canvas, key), MS.cutout.solve(...), MS.cutout.render(...), MS.cutout.maskFor(canvas). */
+(function () {
+  'use strict';
+  const MS = window.MS;
+  const { $, $$, esc, toast, clamp } = MS;
+  const cv = () => MS.canvas;
+
+  const SIZE = 1024;
+  const RUNTIME = 'ai/ort.webgpu.min.js';
+  const PARTS = ['ai/isnet.onnx.part0', 'ai/isnet.onnx.part1'];
+  const MODEL_BYTES = 90625294;
+
+  /* ---------- busy pill (shared by the dialog, Crop and Silhouette) ---------- */
+  let pill = null;
+  function busy(text, pct) {
+    if (text == null) {
+      if (pill) pill.remove();
+      pill = null;
+      return;
+    }
+    if (!pill) {
+      pill = document.createElement('div');
+      pill.className = 'ai-busy';
+      pill.innerHTML = '<span class="ai-spin"></span><span class="ai-txt"></span><span class="ai-bar"><i></i></span>';
+      document.body.appendChild(pill);
+    }
+    pill.querySelector('.ai-txt').textContent = text;
+    const bar = pill.querySelector('.ai-bar');
+    bar.style.display = pct == null ? 'none' : '';
+    bar.firstChild.style.width = clamp(pct || 0, 0, 100) + '%';
+  }
+
+  /* ---------- loading the runtime and the model ---------- */
+  function loadScript(src) {
+    return new Promise((res, rej) => {
+      if (window.ort) return res();
+      const s = document.createElement('script');
+      s.src = src;
+      s.onload = () => res();
+      s.onerror = () => rej(new Error('Could not load ' + src));
+      document.head.appendChild(s);
+    });
+  }
+  async function fetchModel(onProgress) {
+    const got = new Array(PARTS.length).fill(0);
+    const tell = () => onProgress && onProgress(got.reduce((a, b) => a + b, 0) / MODEL_BYTES);
+    const bufs = await Promise.all(
+      PARTS.map(async (u, k) => {
+        const r = await fetch(u);
+        if (!r.ok) throw new Error(u + ' ' + r.status);
+        if (!r.body || !r.body.getReader) return new Uint8Array(await r.arrayBuffer());
+        const rd = r.body.getReader(),
+          chunks = [];
+        let n = 0;
+        for (;;) {
+          const { done, value } = await rd.read();
+          if (done) break;
+          chunks.push(value);
+          n += value.length;
+          got[k] = n;
+          tell();
+        }
+        const out = new Uint8Array(n);
+        let o = 0;
+        chunks.forEach(c => {
+          out.set(c, o);
+          o += c.length;
+        });
+        return out;
+      })
+    );
+    const all = new Uint8Array(bufs.reduce((a, b) => a + b.length, 0));
+    let o = 0;
+    bufs.forEach(b => {
+      all.set(b, o);
+      o += b.length;
+    });
+    return all;
+  }
+
+  let loading = null,
+    session = null,
+    backend = '',
+    modelBytes = null;
+  async function cpuSession() {
+    const ort = window.ort;
+    backend = 'cpu';
+    session = await ort.InferenceSession.create(modelBytes, { executionProviders: ['wasm'], graphOptimizationLevel: 'all' });
+    return session;
+  }
+  function ensure() {
+    if (session) return Promise.resolve(session);
+    if (loading) return loading;
+    loading = (async () => {
+      busy('Starting the AI cut-out…');
+      await loadScript(RUNTIME);
+      const ort = window.ort;
+      ort.env.wasm.wasmPaths = new URL('ai/', location.href).href;
+      ort.env.wasm.numThreads = self.crossOriginIsolated ? clamp(navigator.hardwareConcurrency || 1, 1, 8) : 1;
+      let gpu = false;
+      try {
+        gpu = !!(navigator.gpu && (await navigator.gpu.requestAdapter()));
+      } catch (e) {
+        gpu = false;
+      }
+      if (MS.cutout.forceCpu) gpu = false;
+      // without a graphics card the CPU work runs in a worker, so the app keeps responding while the AI thinks
+      if (!gpu) ort.env.wasm.proxy = true;
+      modelBytes = await fetchModel(f => busy('Downloading the AI cut-out model (first time only)', f * 100));
+      busy('Preparing the AI…');
+      if (gpu) {
+        try {
+          session = await ort.InferenceSession.create(modelBytes, { executionProviders: ['webgpu'], graphOptimizationLevel: 'all' });
+          backend = 'gpu';
+        } catch (e) {
+          console.warn('AI cut-out: graphics card not usable, using the CPU', e);
+          session = null;
+        }
+      }
+      if (!session) await cpuSession();
+      return session;
+    })();
+    loading.catch(() => {
+      loading = null;
+      busy(null);
+    });
+    return loading;
+  }
+
+  /* ---------- canvas helpers ---------- */
+  function canvas(w, h) {
+    const c = document.createElement('canvas');
+    c.width = Math.max(1, Math.round(w));
+    c.height = Math.max(1, Math.round(h));
+    return c;
+  }
+  const ctx2 = c => c.getContext('2d', { willReadFrequently: true });
+  // high-quality resize: halve in steps so big photos do not alias
+  function resized(src, w, h, bg) {
+    let cur = src,
+      cw = src.width,
+      ch = src.height;
+    while (cw / 2 >= w && ch / 2 >= h) {
+      const t = canvas(cw / 2, ch / 2),
+        x = t.getContext('2d');
+      x.imageSmoothingQuality = 'high';
+      x.drawImage(cur, 0, 0, t.width, t.height);
+      cur = t;
+      cw = t.width;
+      ch = t.height;
+    }
+    const o = canvas(w, h),
+      x = ctx2(o);
+    if (bg) {
+      x.fillStyle = bg;
+      x.fillRect(0, 0, o.width, o.height);
+    }
+    x.imageSmoothingQuality = 'high';
+    x.drawImage(cur, 0, 0, o.width, o.height);
+    return o;
+  }
+  function toCanvas(el) {
+    if (el instanceof HTMLCanvasElement) return el;
+    const w = el.naturalWidth || el.videoWidth || el.width,
+      h = el.naturalHeight || el.videoHeight || el.height,
+      c = canvas(w, h);
+    c.getContext('2d').drawImage(el, 0, 0, w, h);
+    return c;
+  }
+
+  /* ---------- running the AI ---------- */
+  const cache = new WeakMap();
+  // returns { raw: Float32Array(1024*1024) 0..1, ms, backend }; the answer is kept per key (a picture's element)
+  async function predict(src, key) {
+    if (key && cache.has(key)) return cache.get(key);
+    await ensure();
+    const ort = window.ort;
+    const c = resized(src, SIZE, SIZE, '#ffffff'),
+      d = ctx2(c).getImageData(0, 0, SIZE, SIZE).data,
+      n = SIZE * SIZE,
+      f = new Float32Array(3 * n);
+    let mx = 1;
+    for (let i = 0; i < d.length; i += 4) mx = Math.max(mx, d[i], d[i + 1], d[i + 2]);
+    for (let i = 0; i < n; i++) {
+      f[i] = d[i * 4] / mx - 0.5;
+      f[n + i] = d[i * 4 + 1] / mx - 0.5;
+      f[2 * n + i] = d[i * 4 + 2] / mx - 0.5;
+    }
+    const t0 = performance.now();
+    const t = setInterval(() => busy('AI is finding the subject… ' + Math.round((performance.now() - t0) / 1000) + ' s'), 500);
+    busy('AI is finding the subject…');
+    let out;
+    try {
+      out = await run(new ort.Tensor('float32', f, [1, 3, SIZE, SIZE]));
+      if (!usable(out) && backend === 'gpu') {
+        // a graphics driver that gives a blank answer: do it again on the CPU
+        console.warn('AI cut-out: blank answer from the graphics card, trying the CPU');
+        await cpuSession();
+        out = await run(new ort.Tensor('float32', f, [1, 3, SIZE, SIZE]));
+      }
+    } finally {
+      clearInterval(t);
+      busy(null);
+    }
+    let lo = Infinity,
+      hi = -Infinity;
+    for (let i = 0; i < n; i++) {
+      const v = out[i];
+      if (v < lo) lo = v;
+      if (v > hi) hi = v;
+    }
+    const raw = new Float32Array(n),
+      k = hi - lo > 1e-6 ? 1 / (hi - lo) : 0;
+    for (let i = 0; i < n; i++) raw[i] = (out[i] - lo) * k;
+    const r = { raw, ms: Math.round(performance.now() - t0), backend };
+    if (key) cache.set(key, r);
+    return r;
+  }
+  async function run(tensor) {
+    const res = await session.run({ input_image: tensor });
+    const o = res.output_image;
+    const data = o.getData ? await o.getData() : o.data;
+    return data;
+  }
+  function usable(d) {
+    let lo = Infinity,
+      hi = -Infinity;
+    for (let i = 0; i < d.length; i += 37) {
+      const v = d[i];
+      if (!isFinite(v)) return false;
+      if (v < lo) lo = v;
+      if (v > hi) hi = v;
+    }
+    return hi - lo > 1e-4;
+  }
+
+  /* ---------- edge refinement (fast colour guided filter) ---------- */
+  // mean over a (2r+1)^2 window, borders use the pixels that exist
+  function box(src, w, h, r) {
+    const tmp = new Float32Array(w * h),
+      out = new Float32Array(w * h),
+      P = new Float64Array(Math.max(w, h) + 1);
+    for (let y = 0; y < h; y++) {
+      const o = y * w;
+      for (let x = 0; x < w; x++) P[x + 1] = P[x] + src[o + x];
+      for (let x = 0; x < w; x++) {
+        const a = Math.max(0, x - r),
+          b = Math.min(w, x + r + 1);
+        tmp[o + x] = (P[b] - P[a]) / (b - a);
+      }
+    }
+    for (let x = 0; x < w; x++) {
+      for (let y = 0; y < h; y++) P[y + 1] = P[y] + tmp[y * w + x];
+      for (let y = 0; y < h; y++) {
+        const a = Math.max(0, y - r),
+          b = Math.min(h, y + r + 1);
+        out[y * w + x] = (P[b] - P[a]) / (b - a);
+      }
+    }
+    return out;
+  }
+  // connected blobs of a 0/1 map: returns labels and sizes
+  function blobs(m, w, h) {
+    const lab = new Int32Array(w * h),
+      q = new Int32Array(w * h),
+      sizes = [0];
+    let id = 0;
+    for (let s = 0; s < m.length; s++) {
+      if (!m[s] || lab[s]) continue;
+      id++;
+      let head = 0,
+        tail = 0;
+      q[tail++] = s;
+      lab[s] = id;
+      while (head < tail) {
+        const p = q[head++],
+          x = p % w,
+          y = (p / w) | 0;
+        if (x > 0 && m[p - 1] && !lab[p - 1]) ((lab[p - 1] = id), (q[tail++] = p - 1));
+        if (x < w - 1 && m[p + 1] && !lab[p + 1]) ((lab[p + 1] = id), (q[tail++] = p + 1));
+        if (y > 0 && m[p - w] && !lab[p - w]) ((lab[p - w] = id), (q[tail++] = p - w));
+        if (y < h - 1 && m[p + w] && !lab[p + w]) ((lab[p + w] = id), (q[tail++] = p + w));
+      }
+      sizes.push(tail);
+    }
+    return { lab, sizes };
+  }
+  const EDGES = {
+    sharp: { r: 2, eps: 2e-4, lo: 0.46, hi: 0.54 },
+    natural: { r: 4, eps: 6e-4, lo: 0.12, hi: 0.88 },
+    soft: { r: 9, eps: 1.2e-3, lo: 0.04, hi: 0.96 },
+  };
+  /* The AI answer + the picture -> smooth fields on a grid of at most 1024 px:
+     A (3 colour weights) and B, so alpha = A.colour + B at any size, and F, the subject's own colour near each edge. */
+  function solve(src, raw, opt) {
+    const W = src.width,
+      H = src.height,
+      s = Math.min(1, SIZE / Math.max(W, H)),
+      w = Math.max(1, Math.round(W * s)),
+      h = Math.max(1, Math.round(H * s)),
+      n = w * h,
+      g = ctx2(resized(src, w, h, '#ffffff')).getImageData(0, 0, w, h).data,
+      e = EDGES[opt.edge] || EDGES.natural,
+      sc = Math.max(w, h) / SIZE,
+      r = Math.max(1, Math.round(e.r * Math.max(0.5, sc)));
+    // AI answer (square) resampled to this grid
+    const p = new Float32Array(n);
+    for (let y = 0; y < h; y++) {
+      const fy = clamp(((y + 0.5) * SIZE) / h - 0.5, 0, SIZE - 1),
+        y0 = Math.floor(fy),
+        y1 = Math.min(SIZE - 1, y0 + 1),
+        ty = fy - y0;
+      for (let x = 0; x < w; x++) {
+        const fx = clamp(((x + 0.5) * SIZE) / w - 0.5, 0, SIZE - 1),
+          x0 = Math.floor(fx),
+          x1 = Math.min(SIZE - 1, x0 + 1),
+          tx = fx - x0;
+        const a = raw[y0 * SIZE + x0] * (1 - tx) + raw[y0 * SIZE + x1] * tx,
+          b = raw[y1 * SIZE + x0] * (1 - tx) + raw[y1 * SIZE + x1] * tx;
+        p[y * w + x] = a * (1 - ty) + b * ty;
+      }
+    }
+    // clean-up: stray specks of subject in the background and small holes of background in the subject
+    if (opt.specks || opt.main) {
+      const fg = new Uint8Array(n);
+      for (let i = 0; i < n; i++) fg[i] = p[i] > 0.5 ? 1 : 0;
+      const { lab, sizes } = blobs(fg, w, h);
+      let big = 0;
+      for (let k = 1; k < sizes.length; k++) if (sizes[k] > sizes[big]) big = k;
+      const minFg = opt.specks ? Math.max(12, n * 0.0012) : 0;
+      for (let i = 0; i < n; i++) {
+        const k = lab[i];
+        if (k && ((opt.main && k !== big) || sizes[k] < minFg)) p[i] = 0;
+      }
+      if (opt.specks) {
+        const bg = new Uint8Array(n);
+        for (let i = 0; i < n; i++) bg[i] = p[i] > 0.5 ? 0 : 1;
+        const hb = blobs(bg, w, h),
+          minBg = Math.max(6, n * 0.00025);
+        // a hole is a background blob that does not touch the picture's border
+        const edge = new Uint8Array(hb.sizes.length);
+        for (let x = 0; x < w; x++) ((edge[hb.lab[x]] = 1), (edge[hb.lab[(h - 1) * w + x]] = 1));
+        for (let y = 0; y < h; y++) ((edge[hb.lab[y * w]] = 1), (edge[hb.lab[y * w + w - 1]] = 1));
+        for (let i = 0; i < n; i++) {
+          const k = hb.lab[i];
+          if (k && !edge[k] && hb.sizes[k] < minBg) p[i] = 1;
+        }
+      }
+    }
+    // colour guided filter (He, Sun & Tang): edges follow the colours of the picture, not the 1024 px blocks of the AI
+    const I = [new Float32Array(n), new Float32Array(n), new Float32Array(n)];
+    for (let i = 0; i < n; i++) {
+      I[0][i] = g[i * 4] / 255;
+      I[1][i] = g[i * 4 + 1] / 255;
+      I[2][i] = g[i * 4 + 2] / 255;
+    }
+    const mul = (a, b) => {
+      const o = new Float32Array(n);
+      for (let i = 0; i < n; i++) o[i] = a[i] * b[i];
+      return o;
+    };
+    const mI = I.map(c => box(c, w, h, r)),
+      mp = box(p, w, h, r),
+      mIp = I.map(c => box(mul(c, p), w, h, r)),
+      vrr = box(mul(I[0], I[0]), w, h, r),
+      vrg = box(mul(I[0], I[1]), w, h, r),
+      vrb = box(mul(I[0], I[2]), w, h, r),
+      vgg = box(mul(I[1], I[1]), w, h, r),
+      vgb = box(mul(I[1], I[2]), w, h, r),
+      vbb = box(mul(I[2], I[2]), w, h, r);
+    const a0 = new Float32Array(n),
+      a1 = new Float32Array(n),
+      a2 = new Float32Array(n),
+      b = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      const r0 = mI[0][i],
+        g0 = mI[1][i],
+        b0 = mI[2][i],
+        m = mp[i];
+      const c0 = mIp[0][i] - r0 * m,
+        c1 = mIp[1][i] - g0 * m,
+        c2 = mIp[2][i] - b0 * m;
+      const s00 = vrr[i] - r0 * r0 + e.eps,
+        s01 = vrg[i] - r0 * g0,
+        s02 = vrb[i] - r0 * b0,
+        s11 = vgg[i] - g0 * g0 + e.eps,
+        s12 = vgb[i] - g0 * b0,
+        s22 = vbb[i] - b0 * b0 + e.eps;
+      // inverse of the symmetric 3x3 covariance
+      const i00 = s11 * s22 - s12 * s12,
+        i01 = s02 * s12 - s01 * s22,
+        i02 = s01 * s12 - s02 * s11,
+        i11 = s00 * s22 - s02 * s02,
+        i12 = s01 * s02 - s00 * s12,
+        i22 = s00 * s11 - s01 * s01,
+        det = s00 * i00 + s01 * i01 + s02 * i02,
+        k = Math.abs(det) > 1e-12 ? 1 / det : 0;
+      const x0 = (i00 * c0 + i01 * c1 + i02 * c2) * k,
+        x1 = (i01 * c0 + i11 * c1 + i12 * c2) * k,
+        x2 = (i02 * c0 + i12 * c1 + i22 * c2) * k;
+      a0[i] = x0;
+      a1[i] = x1;
+      a2[i] = x2;
+      b[i] = m - x0 * r0 - x1 * g0 - x2 * b0;
+    }
+    const A = [box(a0, w, h, r), box(a1, w, h, r), box(a2, w, h, r)],
+      B = box(b, w, h, r);
+    // the subject's own colour near its edge (for cleaning colour fringes)
+    const wt = new Float32Array(n);
+    for (let i = 0; i < n; i++) wt[i] = p[i] > 0.92 ? 1 : 0;
+    const rf = Math.max(2, Math.round(6 * Math.max(0.5, sc))),
+      mw = box(wt, w, h, rf),
+      F = I.map(c => {
+        const o = box(mul(c, wt), w, h, rf);
+        for (let i = 0; i < n; i++) o[i] = mw[i] > 1e-3 ? o[i] / mw[i] : c[i];
+        return o;
+      });
+    return { w, h, A, B, F, opt: Object.assign({}, opt) };
+  }
+
+  /* ---------- the finished picture at any size ---------- */
+  // strokes: [{ keep: true|false, size, pts: [[x, y], ...] }] in the source picture's pixels; k = how much smaller `src` is
+  function render(src, f, opt, strokes, k) {
+    const W = src.width,
+      H = src.height,
+      x2 = ctx2(src),
+      id = x2.getImageData(0, 0, W, H),
+      d = id.data,
+      e = EDGES[opt.edge] || EDGES.natural,
+      lo = opt.clean ? e.lo : 0,
+      hi = opt.clean ? e.hi : 1,
+      span = hi - lo,
+      { w, h, A, B, F } = f;
+    let ov = null;
+    if (strokes && strokes.length) {
+      const oc = canvas(W, H),
+        ox = ctx2(oc);
+      ox.lineCap = ox.lineJoin = 'round';
+      strokes.forEach(s => {
+        ox.strokeStyle = ox.fillStyle = s.keep ? '#ff0000' : '#0000ff';
+        ox.lineWidth = s.size * (k || 1);
+        ox.beginPath();
+        s.pts.forEach(([x, y], i) => (i ? ox.lineTo(x * (k || 1), y * (k || 1)) : ox.moveTo(x * (k || 1), y * (k || 1))));
+        if (s.pts.length === 1) {
+          ox.arc(s.pts[0][0] * (k || 1), s.pts[0][1] * (k || 1), (s.size * (k || 1)) / 2, 0, Math.PI * 2);
+          ox.fill();
+        } else ox.stroke();
+      });
+      ov = ox.getImageData(0, 0, W, H).data;
+    }
+    const sx = w / W,
+      sy = h / H;
+    for (let y = 0; y < H; y++) {
+      const fy = clamp((y + 0.5) * sy - 0.5, 0, h - 1),
+        y0 = Math.floor(fy),
+        y1 = Math.min(h - 1, y0 + 1),
+        ty = fy - y0;
+      for (let x = 0; x < W; x++) {
+        const j = (y * W + x) * 4;
+        if (!d[j + 3]) continue;
+        const fx = clamp((x + 0.5) * sx - 0.5, 0, w - 1),
+          x0 = Math.floor(fx),
+          x1 = Math.min(w - 1, x0 + 1),
+          tx = fx - x0,
+          i00 = y0 * w + x0,
+          i01 = y0 * w + x1,
+          i10 = y1 * w + x0,
+          i11 = y1 * w + x1,
+          w00 = (1 - tx) * (1 - ty),
+          w01 = tx * (1 - ty),
+          w10 = (1 - tx) * ty,
+          w11 = tx * ty;
+        const smp = a => a[i00] * w00 + a[i01] * w01 + a[i10] * w10 + a[i11] * w11;
+        const R = d[j] / 255,
+          G = d[j + 1] / 255,
+          Bl = d[j + 2] / 255;
+        let a = smp(A[0]) * R + smp(A[1]) * G + smp(A[2]) * Bl + smp(B);
+        a = clamp((a - lo) / span, 0, 1);
+        let keepCol = false;
+        if (ov) {
+          const kr = ov[j] / 255,
+            kb = ov[j + 2] / 255,
+            t = Math.max(kr, kb);
+          if (t > 0) {
+            a = a * (1 - t) + (kr >= kb ? 1 : 0) * t;
+            keepCol = kr >= kb;
+          }
+        }
+        if (opt.defringe && !keepCol && a > 0 && a < 0.999) {
+          const q = a * a;
+          d[j] = (smp(F[0]) * (1 - q) + R * q) * 255;
+          d[j + 1] = (smp(F[1]) * (1 - q) + G * q) * 255;
+          d[j + 2] = (smp(F[2]) * (1 - q) + Bl * q) * 255;
+        }
+        d[j + 3] = Math.round(d[j + 3] * a);
+      }
+    }
+    const out = canvas(W, H);
+    out.getContext('2d').putImageData(id, 0, 0);
+    return out;
+  }
+
+  // one call for other tools: the cut-out alpha of a whole picture (canvas the same size, alpha = subject)
+  async function maskFor(src, key, opt) {
+    const o = Object.assign({ edge: 'natural', clean: true, specks: true, main: false, defringe: false }, opt || {});
+    const p = await predict(src, key);
+    return render(src, solve(src, p.raw, o), o, null, 1);
+  }
+
+  /* ---------- the Remove background dialog ---------- */
+  const BGS = [
+    ['checker', 'Checks'],
+    ['#ffffff', 'White'],
+    ['#000000', 'Black'],
+    ['#ff2bd6', 'Pink (shows halos)'],
+    ['#19c37d', 'Green'],
+  ];
+  function pickImage() {
+    const c = cv();
+    let a = c.getActiveObject();
+    if (a && a.type === 'image' && !a.__isBackground) return a;
+    const imgs = c.getObjects().filter(o => o.type === 'image' && o.visible && !o.__isBackground);
+    return imgs.length === 1 ? imgs[0] : null;
+  }
+  let dlg = null;
+  async function open(img) {
+    if (dlg) return;
+    img = img || pickImage();
+    if (!img) {
+      toast('Select a picture first, then click Remove background.');
+      return;
+    }
+    const el = img._originalElement || img._element;
+    let src;
+    try {
+      src = toCanvas(el);
+    } catch (e) {
+      console.error(e);
+      toast('Could not read that picture.');
+      return;
+    }
+    const o = Object.assign(
+      { edge: 'natural', clean: true, specks: true, defringe: true, main: false, bg: 'checker', brush: 30 },
+      MS.store.get('cutout', {}) || {}
+    );
+    if (!EDGES[o.edge]) o.edge = 'natural';
+    const strokes = [];
+    let tool = 'none',
+      fields = null,
+      pred = null,
+      showOrig = false;
+    const pk = Math.min(1, 880 / src.width, 560 / src.height),
+      prevSrc = pk < 1 ? resized(src, src.width * pk, src.height * pk) : src;
+    const body = document.createElement('div');
+    body.innerHTML = `
+      <div class="co-wrap">
+        <div class="co-stage" id="coStage"><canvas id="coView"></canvas><div class="co-wait" id="coWait"><span class="ai-spin"></span><span id="coWaitT">Starting the AI…</span></div></div>
+        <div class="co-side">
+          <div class="co-grp"><label>Edge</label><span class="chips" id="coEdge">
+            <span class="chip" data-v="sharp" data-tip="Crisp edges: products, logos, hard objects">Sharp</span>
+            <span class="chip" data-v="natural" data-tip="Best for most photos">Natural</span>
+            <span class="chip" data-v="soft" data-tip="Keeps fine hair, fur and soft edges">Soft (hair)</span></span></div>
+          <label class="chk" data-tip="Every background pixel becomes fully see-through and the subject fully solid: no faint haze is left behind"><input type="checkbox" id="coClean"> 100% clean background</label>
+          <label class="chk"><input type="checkbox" id="coSpecks"> Remove leftover specks</label>
+          <label class="chk" data-tip="Edge pixels take the subject's own colour instead of a tint of the old background"><input type="checkbox" id="coFringe"> Clean colour fringes</label>
+          <label class="chk"><input type="checkbox" id="coMain"> Keep only the main subject</label>
+          <div class="co-grp"><label>Touch up</label><span class="chips" id="coTool">
+            <span class="chip" data-v="keep" data-tip="Paint over parts that should stay">Keep</span>
+            <span class="chip" data-v="remove" data-tip="Paint over parts that should go">Remove</span>
+            <span class="chip" data-v="none">Off</span></span></div>
+          <div class="r"><label>Brush</label><input type="range" id="coBrush" min="2" max="200" value="${o.brush}" class="grow"></div>
+          <div class="tb-row fill"><button class="btn sm" id="coUndo"><i data-i="undo"></i>Undo stroke</button><button class="btn sm" id="coClear">Clear touch-ups</button></div>
+          <div class="co-grp"><label>Preview on</label><span class="co-bgs" id="coBgs">${BGS.map(([v, n]) => `<button class="co-bg" data-v="${v}" title="${esc(n)}" style="${v === 'checker' ? '' : 'background:' + v}"></button>`).join('')}</span></div>
+          <button class="btn sm" id="coOrig">Hold to see the original</button>
+          <div class="hint" id="coInfo">The AI works on this PC; nothing is uploaded.</div>
+        </div>
+      </div>`;
+    dlg = MS.modal({
+      title: 'Remove background (AI)',
+      wide: true,
+      sticky: true,
+      body,
+      onClose: () => {
+        dlg = null;
+        busy(null);
+      },
+      buttons: [
+        { spacer: true },
+        { label: 'Cancel' },
+        { label: 'Remove background', primary: true, id: 'coGo', keepOpen: true, action: apply },
+      ],
+    });
+    const view = $('#coView', body),
+      stage = $('#coStage', body),
+      go = $('#coGo');
+    view.width = prevSrc.width;
+    view.height = prevSrc.height;
+    view.getContext('2d').drawImage(prevSrc, 0, 0);
+    go.disabled = true;
+    const save = () =>
+      MS.store.set('cutout', {
+        edge: o.edge,
+        clean: o.clean,
+        specks: o.specks,
+        defringe: o.defringe,
+        main: o.main,
+        bg: o.bg,
+        brush: o.brush,
+      });
+    function ui() {
+      $$('#coEdge .chip', body).forEach(c => c.classList.toggle('active', c.dataset.v === o.edge));
+      $$('#coTool .chip', body).forEach(c => c.classList.toggle('active', c.dataset.v === tool));
+      $$('#coBgs .co-bg', body).forEach(c => c.classList.toggle('active', c.dataset.v === o.bg));
+      $('#coClean', body).checked = o.clean;
+      $('#coSpecks', body).checked = o.specks;
+      $('#coFringe', body).checked = o.defringe;
+      $('#coMain', body).checked = o.main;
+      stage.classList.toggle('checker', o.bg === 'checker');
+      stage.style.background = o.bg === 'checker' ? '' : o.bg;
+      view.style.cursor = tool === 'none' ? 'default' : 'crosshair';
+    }
+    let raf = 0;
+    function draw() {
+      cancelAnimationFrame(raf);
+      raf = requestAnimationFrame(() => {
+        const x = view.getContext('2d');
+        x.clearRect(0, 0, view.width, view.height);
+        if (showOrig || !fields) x.drawImage(prevSrc, 0, 0);
+        else x.drawImage(render(prevSrc, fields, o, strokes, pk), 0, 0);
+      });
+    }
+    function resolve() {
+      if (!pred) return;
+      fields = solve(src, pred.raw, o);
+      draw();
+    }
+    ui();
+    // run the AI
+    try {
+      const watch = setInterval(() => {
+        if (pill) $('#coWaitT', body).textContent = pill.querySelector('.ai-txt').textContent;
+      }, 200);
+      try {
+        pred = await predict(src, el);
+      } finally {
+        clearInterval(watch);
+      }
+    } catch (e) {
+      console.error(e);
+      if (dlg) dlg.close();
+      MS.modal({
+        title: 'AI cut-out could not start',
+        body:
+          '<p>' +
+          esc(String((e && e.message) || e)) +
+          '</p><p class="hint">Open Imagination Studio with its launcher (or the installed app) so the ai folder can be read, and use Chrome or Edge. The Magic wand (W) still removes a plain background colour.</p>',
+        buttons: [{ spacer: true }, { label: 'Use Magic wand', action: () => MS.setTool('wand') }, { label: 'OK', primary: true }],
+      });
+      return;
+    }
+    if (!dlg) return;
+    $('#coWait', body).remove();
+    $('#coInfo', body).textContent =
+      'Found in ' +
+      (pred.ms / 1000).toFixed(1) +
+      ' s on your ' +
+      (pred.backend === 'gpu' ? 'graphics card' : 'CPU') +
+      '. The AI works on this PC; nothing is uploaded.';
+    go.disabled = false;
+    resolve();
+
+    // controls
+    $('#coEdge', body).addEventListener('click', e => {
+      const c = e.target.closest('.chip');
+      if (!c) return;
+      o.edge = c.dataset.v;
+      save();
+      ui();
+      resolve();
+    });
+    [
+      ['coClean', 'clean', false],
+      ['coSpecks', 'specks', true],
+      ['coFringe', 'defringe', false],
+      ['coMain', 'main', true],
+    ].forEach(([id, k, needSolve]) =>
+      $('#' + id, body).addEventListener('change', e => {
+        o[k] = e.target.checked;
+        save();
+        needSolve ? resolve() : draw();
+      })
+    );
+    $('#coTool', body).addEventListener('click', e => {
+      const c = e.target.closest('.chip');
+      if (!c) return;
+      tool = c.dataset.v;
+      ui();
+    });
+    $('#coBrush', body).addEventListener('input', e => {
+      o.brush = +e.target.value;
+      save();
+    });
+    $('#coUndo', body).addEventListener('click', () => {
+      strokes.pop();
+      draw();
+    });
+    $('#coClear', body).addEventListener('click', () => {
+      strokes.length = 0;
+      draw();
+    });
+    $('#coBgs', body).addEventListener('click', e => {
+      const b = e.target.closest('.co-bg');
+      if (!b) return;
+      o.bg = b.dataset.v;
+      save();
+      ui();
+    });
+    const orig = $('#coOrig', body),
+      hold = v => () => {
+        showOrig = v;
+        draw();
+      };
+    orig.addEventListener('pointerdown', hold(true));
+    ['pointerup', 'pointerleave'].forEach(t => orig.addEventListener(t, hold(false)));
+    // painting touch-ups (stored in the full picture's pixels)
+    let cur = null;
+    const at = e => {
+      const r = view.getBoundingClientRect();
+      return [(((e.clientX - r.left) / r.width) * view.width) / pk, (((e.clientY - r.top) / r.height) * view.height) / pk];
+    };
+    view.addEventListener('pointerdown', e => {
+      if (tool === 'none' || !fields) return;
+      view.setPointerCapture(e.pointerId);
+      const r = view.getBoundingClientRect();
+      cur = { keep: tool === 'keep', size: (o.brush * view.width) / r.width / pk, pts: [at(e)] };
+      strokes.push(cur);
+      draw();
+    });
+    view.addEventListener('pointermove', e => {
+      if (!cur) return;
+      cur.pts.push(at(e));
+      draw();
+    });
+    ['pointerup', 'pointercancel'].forEach(t => view.addEventListener(t, () => (cur = null)));
+
+    function apply() {
+      if (!fields) return false;
+      go.disabled = true;
+      go.textContent = 'Working…';
+      busy('Cutting out at full size…');
+      setTimeout(() => {
+        try {
+          const out = render(src, fields, o, strokes, 1);
+          img.setElement(out, { width: out.width, height: out.height });
+          img._isEraseCanvas = true;
+          img.dirty = true;
+          MS.dirtyObj && MS.dirtyObj(img);
+          cv().requestRenderAll();
+          MS.commit('Remove background (AI)');
+          busy(null);
+          dlg && dlg.close();
+          toast('Background removed. Ctrl+Z brings it back.');
+        } catch (e) {
+          console.error(e);
+          busy(null);
+          go.disabled = false;
+          go.textContent = 'Remove background';
+          toast('Could not finish the cut-out: ' + ((e && e.message) || e));
+        }
+      }, 30);
+      return false;
+    }
+  }
+
+  MS.cutout = { open, predict, solve, render, maskFor, ensure, busy, toCanvas, resized, forceCpu: false };
+  if (MS.tools && MS.tools.reg)
+    MS.tools.reg({
+      id: 'cutout',
+      label: 'Remove background (AI)',
+      icon: 'cutout',
+      key: '',
+      action: true,
+      run: () => open(),
+      hint: 'Select a picture, then click: the AI removes its background (touch up with Keep / Remove brushes)',
+    });
+})();
+
+;
 /* js/smartcut.js */
 /* Imagination Studio - smart edge detection, shared by the Crop tool ("Smart edge") and the Silhouette maker.
    MS.smart.mask(rgba, w, h, inside): you say roughly where the subject is (inside = 1) and where it certainly is not (0);
@@ -7625,7 +8427,8 @@ document.addEventListener('DOMContentLoaded', () => {
    Pick the tool (hover it for the same shape grid the draw tools have: Freehand, Smart edge, or any shape), then draw round part of an element.
    The element is cut in two and BOTH parts stay on screen as their own pictures: the piece you drew round, and what was left behind.
    Each one moves, resizes, saves or deletes on its own, and its hit box is trimmed to its real shape (clicks on the empty corners pass through).
-   Smart edge: loop loosely round the subject and the cut snaps to the subject's real edge (js/smartcut.js). */
+   Smart edge: loop loosely round the subject; the AI cut-out (js/cutout.js) finds the subject inside the loop and the cut follows its
+   real edge. Without the AI (no ai folder, very old browser) the colour edge finder in js/smartcut.js is used. */
 (function () {
   'use strict';
   const MS = window.MS,
@@ -7635,7 +8438,14 @@ document.addEventListener('DOMContentLoaded', () => {
   if (!T || !MS.makeShape) return;
   const cv = () => MS.canvas;
   const KINDS = MS.shapeKinds.filter(k => k !== 'cross' && k !== 'ring');
-  const NAMES = { rrect: 'Rounded rectangle', star4: '4-point star', rtriangle: 'Right triangle', blockarrow: 'Block arrow', darrow: 'Double arrow', bolt: 'Lightning bolt' };
+  const NAMES = {
+    rrect: 'Rounded rectangle',
+    star4: '4-point star',
+    rtriangle: 'Right triangle',
+    blockarrow: 'Block arrow',
+    darrow: 'Double arrow',
+    bolt: 'Lightning bolt',
+  };
   const label = k => NAMES[k] || k.charAt(0).toUpperCase() + k.slice(1);
   const kindOf = () => (T.current() || {}).cropKind || 'free';
   const loopy = k => k === 'free' || k === 'smart'; // drawn by dragging a loop, not a box
@@ -7707,10 +8517,12 @@ document.addEventListener('DOMContentLoaded', () => {
       return null;
     };
     const r = shape.getBoundingRect(true, true);
-    const hit = under(pt) || under(start) || under({ x: r.left + 2, y: r.top + 2 }) || under({ x: r.left + r.width - 2, y: r.top + r.height - 2 });
+    const hit =
+      under(pt) || under(start) || under({ x: r.left + 2, y: r.top + 2 }) || under({ x: r.left + r.width - 2, y: r.top + r.height - 2 });
     if (hit) return hit;
     for (let i = objs.length - 1; i >= 0; i--)
-      if (objs[i].intersectsWithRect(new fabric.Point(r.left, r.top), new fabric.Point(r.left + r.width, r.top + r.height), true, true)) return objs[i];
+      if (objs[i].intersectsWithRect(new fabric.Point(r.left, r.top), new fabric.Point(r.left + r.width, r.top + r.height), true, true))
+        return objs[i];
     return ok(a) && a.type !== 'activeSelection' ? a : null;
   }
 
@@ -7723,7 +8535,13 @@ document.addEventListener('DOMContentLoaded', () => {
       const clip = await clone(shape);
       const tc = target.getCenterPoint(),
         sc = shape.getCenterPoint();
-      const mx = fabric.util.composeMatrix({ translateX: tc.x, translateY: tc.y, angle: target.angle || 0, scaleX: target.scaleX, scaleY: target.scaleY });
+      const mx = fabric.util.composeMatrix({
+        translateX: tc.x,
+        translateY: tc.y,
+        angle: target.angle || 0,
+        scaleX: target.scaleX,
+        scaleY: target.scaleY,
+      });
       const loc = fabric.util.transformPoint(sc, fabric.util.invertTransform(mx));
       clip.set({
         fill: '#000000',
@@ -7783,15 +8601,79 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
   // smart edge: the rough loop says where the subject is, the colours of the picture say where its edge really runs
+  // the AI cut-out (js/cutout.js) looks only at the part inside the loop, so whatever you looped is the subject it finds
+  async function aiMask(full, rough) {
+    const W = full.width,
+      H = full.height,
+      rd = rough.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, W, H).data;
+    let x0 = W,
+      y0 = H,
+      x1 = -1,
+      y1 = -1,
+      area = 0;
+    for (let y = 0; y < H; y++)
+      for (let x = 0; x < W; x++)
+        if (rd[(y * W + x) * 4 + 3] > 128) {
+          area++;
+          if (x < x0) x0 = x;
+          if (x > x1) x1 = x;
+          if (y < y0) y0 = y;
+          if (y > y1) y1 = y;
+        }
+    if (x1 < 0) return null;
+    const pad = Math.round(Math.max(x1 - x0, y1 - y0) * 0.06) + 4,
+      bx = Math.max(0, x0 - pad),
+      by = Math.max(0, y0 - pad),
+      bw = Math.min(W, x1 + pad + 1) - bx,
+      bh = Math.min(H, y1 + pad + 1) - by;
+    const crop = document.createElement('canvas');
+    crop.width = bw;
+    crop.height = bh;
+    crop.getContext('2d').drawImage(full, -bx, -by);
+    const m = await MS.cutout.maskFor(crop, null, { edge: 'natural', clean: true, specks: true });
+    // the loop, grown a little, limits the cut so nothing far outside it is taken
+    const grow = document.createElement('canvas');
+    grow.width = W;
+    grow.height = H;
+    const gx = grow.getContext('2d', { willReadFrequently: true });
+    gx.filter = 'blur(' + Math.max(2, Math.round(pad / 2)) + 'px)';
+    gx.drawImage(rough, 0, 0);
+    gx.filter = 'none';
+    const gd = gx.getImageData(0, 0, W, H);
+    for (let i = 3; i < gd.data.length; i += 4) gd.data[i] = gd.data[i] > 6 ? 255 : 0;
+    gx.putImageData(gd, 0, 0);
+    const out = document.createElement('canvas');
+    out.width = W;
+    out.height = H;
+    const ox = out.getContext('2d', { willReadFrequently: true });
+    ox.drawImage(m, bx, by);
+    ox.globalCompositeOperation = 'destination-in';
+    ox.drawImage(grow, 0, 0);
+    // nothing the AI recognises inside the loop: let the colour method try instead
+    const od = ox.getImageData(bx, by, bw, bh).data;
+    let got = 0;
+    for (let i = 3; i < od.length; i += 4) if (od[i] > 128) got++;
+    return got > area * 0.03 ? out : null;
+  }
   async function smartParts(target, shape, m) {
     const full = await shot(target, null, false, m),
       rough = await shot(target, shape, false, m);
-    const a = MS.smart.work(full, 700),
-      b = MS.smart.work(rough, 700);
-    const inside = new Uint8Array(a.w * a.h);
-    for (let i = 0; i < inside.length; i++) inside[i] = b.data[i * 4 + 3] > 128 ? 1 : 0;
-    const mk = MS.smart.mask(a.data, a.w, a.h, inside);
-    const mc = MS.smart.maskCanvas(mk, a.w, a.h, full.width, full.height);
+    let mc = null;
+    if (MS.cutout)
+      try {
+        mc = await aiMask(full, rough);
+      } catch (e) {
+        console.warn('Smart edge: AI cut-out not available, using colour edges', e);
+        toast('AI cut-out not available here, so the edge is found by colour.', 3500);
+      }
+    if (!mc) {
+      const a = MS.smart.work(full, 700),
+        b = MS.smart.work(rough, 700);
+      const inside = new Uint8Array(a.w * a.h);
+      for (let i = 0; i < inside.length; i++) inside[i] = b.data[i * 4 + 3] > 128 ? 1 : 0;
+      const mk = MS.smart.mask(a.data, a.w, a.h, inside);
+      mc = MS.smart.maskCanvas(mk, a.w, a.h, full.width, full.height);
+    }
     const part = op => {
       const c = document.createElement('canvas');
       c.width = full.width;
@@ -7905,7 +8787,7 @@ document.addEventListener('DOMContentLoaded', () => {
     optionsHtml() {
       const k = kindOf();
       return `<div class="og"><span class="opt-pill">${k === 'free' ? 'Freehand' : k === 'smart' ? 'Smart edge' : label(k)}</span></div>
-      <div class="og hint">${k === 'smart' ? 'Loop loosely round the subject, a little outside its edge: the cut snaps to the real edge' : 'Drag round what you want to cut out'} · hover the Crop button on the left to change the shape · <kbd>Esc</kbd> cancels</div>`;
+      <div class="og hint">${k === 'smart' ? 'Loop loosely round the subject, a little outside its edge: the AI finds the subject and the cut follows its real edge' : 'Drag round what you want to cut out'} · hover the Crop button on the left to change the shape · <kbd>Esc</kbd> cancels</div>`;
     },
   };
   [['free', 'crop'], ['smart', 'wand'], ...KINDS.map(k => [k, (T.defs[k] || {}).icon || 'crop'])].forEach(([k, icon]) =>
@@ -7937,7 +8819,8 @@ document.addEventListener('DOMContentLoaded', () => {
    Select a picture, click the Silhouette tool: the picture's contrast is stretched and read in one of nine styles (solid subject,
    hard contrast, soft cut-paper, clean stencil, three / four tones, line art, halftone dots, scan lines). Every style is shown live on
    your own picture so you can see what you want, then a Level (how much turns to ink), ink colour, paper colour and invert are fine-tuned.
-   "Solid subject" uses the smart edge finder (js/smartcut.js) - or the picture's own transparency when it has some.
+   "Solid subject" uses the AI cut-out (js/cutout.js; colour edge finder js/smartcut.js until it answers or if it cannot run)
+   - or the picture's own transparency when it has some.
    Make it adds the result as a new picture on top; the original is hidden (it can be kept visible). */
 (function () {
   'use strict';
@@ -8094,8 +8977,26 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   /* ---------- the nine styles: each returns how much ink (0-255) every pixel gets ---------- */
+  let aiMask = null; // the AI cut-out of the open picture (js/cutout.js), once it has arrived
   function subject(P) {
-    if (P.hasAlpha) return blurU8(Uint8Array.from(P.op, v => (v ? 255 : 0)), P.w, P.h, 1);
+    if (P.hasAlpha)
+      return blurU8(
+        Uint8Array.from(P.op, v => (v ? 255 : 0)),
+        P.w,
+        P.h,
+        1
+      );
+    if (!P.seg && aiMask) {
+      const c = document.createElement('canvas');
+      c.width = P.w;
+      c.height = P.h;
+      const x = c.getContext('2d', { willReadFrequently: true });
+      x.imageSmoothingQuality = 'high';
+      x.drawImage(aiMask, 0, 0, P.w, P.h);
+      const d = x.getImageData(0, 0, P.w, P.h).data;
+      P.seg = new Uint8Array(P.n);
+      for (let i = 0; i < P.n; i++) P.seg[i] = d[i * 4 + 3];
+    }
     if (!P.seg) {
       const a = MS.smart.work(P.canvas, 480),
         inside = new Uint8Array(a.w * a.h),
@@ -8165,7 +9066,7 @@ document.addEventListener('DOMContentLoaded', () => {
       const c = canvasOf(w, h),
         x = c.getContext('2d', { willReadFrequently: true });
       x.fillStyle = '#000';
-      const dark = (m, cover) => (cover < 0.3 ? 0 : clamp((((255 - m) - (255 - thr)) / 255) * 1.7 + 0.5, 0, 1));
+      const dark = (m, cover) => (cover < 0.3 ? 0 : clamp(((255 - m - (255 - thr)) / 255) * 1.7 + 0.5, 0, 1));
       if (style === 'halftone') {
         const cell = Math.max(5, Math.round(big / 55));
         for (let cy = 0; cy < h; cy += cell)
@@ -8270,7 +9171,10 @@ document.addEventListener('DOMContentLoaded', () => {
       toast('Could not read that picture.');
       return;
     }
-    const o = Object.assign({ style: 'subject', level: 0, ink: '#111111', paper: null, invert: false, keep: false }, MS.store.get('silhouette', {}) || {});
+    const o = Object.assign(
+      { style: 'subject', level: 0, ink: '#111111', paper: null, invert: false, keep: false },
+      MS.store.get('silhouette', {}) || {}
+    );
     if (!STYLES.some(s => s[0] === o.style)) o.style = 'subject';
     let paperOn = !!o.paper,
       paperCol = o.paper || '#ffffff';
@@ -8295,8 +9199,16 @@ document.addEventListener('DOMContentLoaded', () => {
       title: 'Silhouette maker',
       wide: true,
       body,
-      onClose: () => (openApi = null),
-      buttons: [{ spacer: true }, { label: 'Cancel' }, { label: 'Make silhouette', primary: true, id: 'silGo', keepOpen: true, action: make }],
+      onClose: () => {
+        openApi = null;
+        aiMask = null;
+        MS.cutout && MS.cutout.busy(null);
+      },
+      buttons: [
+        { spacer: true },
+        { label: 'Cancel' },
+        { label: 'Make silhouette', primary: true, id: 'silGo', keepOpen: true, action: make },
+      ],
     });
     const opts = () => ({ level: o.level, ink: o.ink, paper: paperOn ? paperCol : null, invert: o.invert });
     let timer = 0;
@@ -8321,7 +9233,14 @@ document.addEventListener('DOMContentLoaded', () => {
     const soon = () => {
       clearTimeout(timer);
       timer = setTimeout(draw, 60);
-      MS.store.set('silhouette', { style: o.style, level: o.level, ink: o.ink, paper: paperOn ? paperCol : null, invert: o.invert, keep: o.keep });
+      MS.store.set('silhouette', {
+        style: o.style,
+        level: o.level,
+        ink: o.ink,
+        paper: paperOn ? paperCol : null,
+        invert: o.invert,
+        keep: o.keep,
+      });
     };
     $('.sil-grid', body).addEventListener('click', e => {
       const b = e.target.closest('.sil-th');
@@ -8351,44 +9270,61 @@ document.addEventListener('DOMContentLoaded', () => {
     $('#silInv', body).addEventListener('change', e => ((o.invert = e.target.checked), soon()));
     $('#silKeep', body).addEventListener('change', e => ((o.keep = e.target.checked), soon()));
     draw();
+    // Solid subject: the AI finds the subject; until it answers (or if it cannot run) the colour method is shown
+    aiMask = null;
+    const aiJob =
+      !mid.hasAlpha && MS.cutout
+        ? MS.cutout
+            .maskFor(src, null, { edge: 'natural', clean: true, specks: true })
+            .then(c => {
+              if (!openApi) return;
+              aiMask = c;
+              small.seg = mid.seg = null;
+              draw();
+            })
+            .catch(e => console.warn('Silhouette: AI cut-out not available, using colour edges', e))
+        : null;
 
     function make() {
       const go = $('#silGo');
       go.disabled = true;
       go.textContent = 'Working…';
-      setTimeout(() => {
-        try {
-          const c = cv(),
-            P = prep(src, 3000),
-            r = paint(P, o.style, opts());
-          const img = new fabric.Image(r, {
-            left: br.left,
-            top: br.top,
-            originX: 'left',
-            originY: 'top',
-            scaleX: br.width / r.width,
-            scaleY: br.height / r.height,
-          });
-          img.name = (target.name || 'picture') + ' silhouette';
-          const idx = c.getObjects().indexOf(target);
-          if (!o.keep) {
-            target.visible = false;
-            target.dirty = true;
+      const wait = o.style === 'subject' && aiJob ? aiJob : Promise.resolve();
+      wait.then(() =>
+        setTimeout(() => {
+          try {
+            const c = cv(),
+              P = prep(src, 3000),
+              r = paint(P, o.style, opts());
+            const img = new fabric.Image(r, {
+              left: br.left,
+              top: br.top,
+              originX: 'left',
+              originY: 'top',
+              scaleX: br.width / r.width,
+              scaleY: br.height / r.height,
+            });
+            img.name = (target.name || 'picture') + ' silhouette';
+            const idx = c.getObjects().indexOf(target);
+            if (!o.keep) {
+              target.visible = false;
+              target.dirty = true;
+            }
+            c.discardActiveObject();
+            c.insertAt(img, idx + 1);
+            c.setActiveObject(img);
+            c.requestRenderAll();
+            MS.commit('Silhouette');
+            openApi && openApi.close();
+            toast('Silhouette made. The original picture is hidden underneath' + (o.keep ? ' (kept visible)' : '') + '.', 4000);
+          } catch (e) {
+            console.error(e);
+            go.disabled = false;
+            go.textContent = 'Make silhouette';
+            toast('Could not make the silhouette.');
           }
-          c.discardActiveObject();
-          c.insertAt(img, idx + 1);
-          c.setActiveObject(img);
-          c.requestRenderAll();
-          MS.commit('Silhouette');
-          openApi && openApi.close();
-          toast('Silhouette made. The original picture is hidden underneath' + (o.keep ? ' (kept visible)' : '') + '.', 4000);
-        } catch (e) {
-          console.error(e);
-          go.disabled = false;
-          go.textContent = 'Make silhouette';
-          toast('Could not make the silhouette.');
-        }
-      }, 30);
+        }, 30)
+      );
     }
   }
 
@@ -11047,6 +11983,7 @@ document.addEventListener('DOMContentLoaded', () => {
       }
     });
     $('#btnImgWand').addEventListener('click', () => MS.setTool('wand'));
+    $('#btnImgCutout').addEventListener('click', () => MS.cutout && MS.cutout.open());
     $('#btnImgEraser').addEventListener('click', () => MS.setTool('eraser'));
     // arrange
     $('#btnBringFront').addEventListener('click', () => MS.ops.order('front'));
@@ -29179,7 +30116,8 @@ ${hist ? 'CONVERSATION SO FAR:\n' + hist + '\n\n' : ''}USER: ${userText}`;
       sum: 'Cut a piece out of a picture, and see any picture as a silhouette in nine styles.',
       bullets: [
         'Crop tool (C): draw round part of a picture, shape or text, freehand or with any shape from the shape menu. The piece you cut out and the part left behind both stay as their own pictures.',
-        'Smart edge: loop loosely round a subject and the cut snaps to its real edge.',
+        'Smart edge: loop loosely round a subject, a little outside it. The AI finds the subject inside your loop and the cut follows its real edge (the first use downloads the AI once).',
+        'Solid subject in the Silhouette maker uses the same AI, so the shape is the real outline of the subject.',
         'Silhouette maker (left toolbar): select a picture to see it in nine styles (solid, hard contrast, cut-paper, stencil, three and four tones, line art, halftone dots, scan lines). Choose how dark it goes, the ink and paper colours, or invert.',
       ],
       steps: [],
@@ -29191,13 +30129,22 @@ ${hist ? 'CONVERSATION SO FAR:\n' + hist + '\n\n' : ''}USER: ${userText}`;
       sum: 'Bring in pictures, remove backgrounds, erase, trace to vectors.',
       bullets: [
         'Drop pictures on the canvas, or File ▸ Import picture / SVG.',
-        'Magic wand removes a colour; Eraser rubs out; Trace turns a picture into editable shapes.',
+        'Remove background (AI): select a picture and click it (left toolbar, or Picture ▸ Remove background (AI)). The AI finds the subject and removes everything else. It runs on this PC, nothing is uploaded. The first time it downloads its 90 MB model once.',
+        'In the Remove background window: Edge = Sharp (products, logos), Natural (most photos) or Soft (hair and fur). 100% clean background makes every background pixel fully see-through. Remove leftover specks, Clean colour fringes and Keep only the main subject tidy the result.',
+        'Touch up: pick Keep or Remove and paint over anything the AI got wrong. Preview on white, black or pink to spot halos; hold the button to see the original.',
+        'Magic wand (Remove a colour) removes one colour; Eraser rubs out; Trace turns a picture into editable shapes.',
       ],
       steps: [
         {
           sel: '#toolbox [data-tool="image"]',
           title: 'Add a picture',
           text: 'Opens a file picker. You can also drag pictures straight onto the canvas or paste with Ctrl+V.',
+          place: 'right',
+        },
+        {
+          sel: '#toolbox [data-tool="cutout"]',
+          title: 'Remove background (AI)',
+          text: 'Select a picture, then click here. The AI removes the background; touch it up with the Keep and Remove brushes.',
           place: 'right',
         },
         {

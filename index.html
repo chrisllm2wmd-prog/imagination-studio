@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data: blob:; media-src 'self' blob:; worker-src 'self' blob:; connect-src 'self' data: blob: https://api.anthropic.com; object-src 'none'; base-uri 'self'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data: blob:; media-src 'self' blob:; worker-src 'self' blob:; connect-src 'self' data: blob: https://api.anthropic.com; object-src 'none'; base-uri 'self'; form-action 'none'">
 <title>Imagination Studio</title>
 <style>html,body{background:#0b0c10;margin:0}</style>
 <link rel="manifest" href="manifest.webmanifest">
@@ -11,7 +11,7 @@
 <link rel="icon" type="image/png" href="assets/icons/icon-192.png">
 <link rel="apple-touch-icon" href="assets/icons/icon-192.png">
 <link rel="stylesheet" href="css/studio.css">
-<script src="app.js?v=4.29.2-beta" defer></script>
+<script src="app.js?v=4.30-beta" defer></script>
 </head>
 <body data-ws="logo">
 
@@ -268,7 +268,8 @@
                   <div class="r"><label>Pixelate</label><input type="range" id="fxPixel" min="1" max="100" value="1"></div>
                   <div class="r"><label>Noise</label><input type="range" id="fxNoise" min="0" max="800" value="0"></div>
                   <div class="tb-row fill">
-                    <button class="btn sm" id="btnImgWand"><i data-i="wand"></i>Remove background</button>
+                    <button class="btn sm primary" id="btnImgCutout" data-tip="The AI finds the subject and removes everything else (touch up with Keep / Remove brushes)"><i data-i="cutout"></i>Remove background (AI)</button>
+                    <button class="btn sm" id="btnImgWand" data-tip="Magic wand: click a colour to remove it"><i data-i="wand"></i>Remove a colour</button>
                     <button class="btn sm" id="btnImgEraser"><i data-i="eraser"></i>Erase</button>
                     <button class="btn sm" id="btnImgReset">Reset</button>
                     <button class="btn sm" id="btnImgTrace" data-tip="Turn this picture into editable vector shapes"><i data-i="pen"></i>Trace to vector…</button>

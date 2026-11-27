@@ -1,8 +1,9 @@
 /* Imagination Studio service worker: offline use + safe updates.
    VERSION is stamped by make-download.ps1, so every new build gets its own cache and the browser sees a changed sw.js. */
-const VERSION = '4.29.2 beta';
+const VERSION = '4.30 beta';
 const CACHE = 'imagination-' + VERSION;
-const SHELL = ['./', 'index.html', 'manifest.webmanifest', 'css/studio.css', 'fonts/fonts.css', 'assets/logo-mark.png', 'assets/logo-full.png', 'assets/consult-pack.html', 'assets/icons/icon-192.png', 'assets/icons/icon-512.png', 'app.js?v=4.29.2-beta'];
+const AI_CACHE = 'ai-cutout-isnet-1'; // change the number only when the files in ai/ change
+const SHELL = ['./', 'index.html', 'manifest.webmanifest', 'css/studio.css', 'fonts/fonts.css', 'assets/logo-mark.png', 'assets/logo-full.png', 'assets/consult-pack.html', 'assets/icons/icon-192.png', 'assets/icons/icon-512.png', 'app.js?v=4.30-beta'];
 
 self.addEventListener('install', e => {
   // fetch fresh copies (bypass the browser HTTP cache) and keep them; the new worker WAITS until the user accepts the update.
@@ -71,6 +72,19 @@ self.addEventListener('fetch', e => {
   )
     return; // release.json is always fetched live: it is how the title screen learns about a new build
   // never touch the Claude / save endpoints or other sites
+  // the AI cut-out (ai/: 90 MB model + runtime) is kept in its own cache that survives app updates, so it downloads once
+  if (url.pathname.includes('/ai/')) {
+    e.respondWith(
+      caches.open(AI_CACHE).then(async c => {
+        const hit = await c.match(req, { ignoreSearch: true });
+        if (hit) return hit;
+        const r = await fetch(req);
+        if (r.ok && r.type === 'basic') c.put(req, r.clone());
+        return r;
+      })
+    );
+    return;
+  }
   e.respondWith(
     caches.open(CACHE).then(async c => {
       const hit = await c.match(req, { ignoreSearch: true });
