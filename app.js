@@ -474,7 +474,7 @@ window.FONT_CATEGORY_ORDER=["Stencil & Military", "Distressed & Grunge", "Graffi
 /* js/version.js */
 /* Imagination Studio version. ALWAYS count up when something ships, and keep this the only place the number lives.
    3.x = the animation / GIF studio releases. */
-window.IMAGINATION_VERSION = '4.30 beta';
+window.IMAGINATION_VERSION = '4.31 beta';
 // always visible, bottom right of the editor
 document.addEventListener('DOMContentLoaded', () => {
   const sb = document.getElementById('statusbar');
@@ -627,6 +627,7 @@ document.addEventListener('DOMContentLoaded', () => {
     compare: 'M12 3v18M4 6h5v12H4z',
     merge: 'M5 4v6a4 4 0 004 4h6M19 4v6a4 4 0 01-4 4M12 14v6',
     mproject: 'M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2zM12 11v6M9 14h6',
+    stretch: 'M3 12h18M3 12l3.5-3.5M3 12l3.5 3.5M21 12l-3.5-3.5M21 12l-3.5 3.5M9 4.5v15M15 4.5v15',
     cutout:
       'M3 8V3h5M16 3h5v5M21 16v5h-5M8 21H3v-5M12 6.5a2.7 2.7 0 100 5.4 2.7 2.7 0 000-5.4zM6.8 18c.6-2.7 2.7-4.3 5.2-4.3s4.6 1.6 5.2 4.3',
     silhouette: 'M12 3.5a3.8 3.8 0 100 7.6 3.8 3.8 0 000-7.6zM4.5 20.5c0-4.6 3.4-7.4 7.5-7.4s7.5 2.8 7.5 7.4z',
@@ -6760,6 +6761,7 @@ document.addEventListener('DOMContentLoaded', () => {
     add('wand');
     add('eraser');
     if (defs['crop:free']) add('crop:free', 'crop');
+    if (defs.stretch) add('stretch');
     if (defs.silhouette) add('silhouette');
     add('dropper');
     sep();
@@ -7536,7 +7538,13 @@ document.addEventListener('DOMContentLoaded', () => {
       ort.env.wasm.numThreads = self.crossOriginIsolated ? clamp(navigator.hardwareConcurrency || 1, 1, 8) : 1;
       let gpu = false;
       try {
-        gpu = !!(navigator.gpu && (await navigator.gpu.requestAdapter()));
+        const ad = navigator.gpu && (await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' }));
+        gpu = !!ad;
+        // a built-in (Intel) graphics chip is no faster than 4+ CPU cores, and the CPU worker keeps going when the
+        // window is in the background, so with every core available the CPU is the better choice there
+        const info = ad && (ad.info || {}),
+          builtIn = !!ad && (ad.isFallbackAdapter || /intel/i.test((info.vendor || '') + ' ' + (info.description || '')));
+        if (builtIn && self.crossOriginIsolated && (navigator.hardwareConcurrency || 1) >= 4) gpu = false;
       } catch (e) {
         gpu = false;
       }
@@ -7856,8 +7864,46 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   /* ---------- the finished picture at any size ---------- */
-  // strokes: [{ keep: true|false, size, pts: [[x, y], ...] }] in the source picture's pixels; k = how much smaller `src` is
-  function render(src, f, opt, strokes, k) {
+  /* strokes: [{ keep, shape: 'round' | 'square' | 'lasso', size, pts: [[x, y], ...] }] in the full picture's pixels.
+     src is a window onto the full picture: its pixel (x, y) is full-picture point (win.ox + x / k, win.oy + y / k). */
+  function paintStrokes(ox, strokes, k, win) {
+    const P = (x, y) => [(x - win.ox) * k, (y - win.oy) * k];
+    ox.lineCap = ox.lineJoin = 'round';
+    strokes.forEach(s => {
+      ox.strokeStyle = ox.fillStyle = s.keep ? '#ff0000' : '#0000ff';
+      const sz = s.size * k,
+        pts = s.pts.map(([x, y]) => P(x, y));
+      if (s.shape === 'lasso') {
+        if (pts.length < 3) return;
+        ox.beginPath();
+        pts.forEach(([x, y], i) => (i ? ox.lineTo(x, y) : ox.moveTo(x, y)));
+        ox.closePath();
+        ox.fill();
+      } else if (s.shape === 'square') {
+        // squares stamped along the path, always upright
+        const st = Math.max(1, sz / 5);
+        let [lx, ly] = pts[0];
+        ox.fillRect(lx - sz / 2, ly - sz / 2, sz, sz);
+        for (let i = 1; i < pts.length; i++) {
+          const [x, y] = pts[i],
+            n = Math.ceil(Math.hypot(x - lx, y - ly) / st);
+          for (let j = 1; j <= n; j++) ox.fillRect(lx + ((x - lx) * j) / n - sz / 2, ly + ((y - ly) * j) / n - sz / 2, sz, sz);
+          lx = x;
+          ly = y;
+        }
+      } else {
+        ox.lineWidth = sz;
+        ox.beginPath();
+        pts.forEach(([x, y], i) => (i ? ox.lineTo(x, y) : ox.moveTo(x, y)));
+        if (pts.length === 1) {
+          ox.arc(pts[0][0], pts[0][1], sz / 2, 0, Math.PI * 2);
+          ox.fill();
+        } else ox.stroke();
+      }
+    });
+  }
+  function render(src, f, opt, strokes, k, win) {
+    k = k || 1;
     const W = src.width,
       H = src.height,
       x2 = ctx2(src),
@@ -7868,34 +7914,25 @@ document.addEventListener('DOMContentLoaded', () => {
       hi = opt.clean ? e.hi : 1,
       span = hi - lo,
       { w, h, A, B, F } = f;
+    win = win || { ox: 0, oy: 0, fullW: W / k, fullH: H / k };
     let ov = null;
     if (strokes && strokes.length) {
       const oc = canvas(W, H),
         ox = ctx2(oc);
-      ox.lineCap = ox.lineJoin = 'round';
-      strokes.forEach(s => {
-        ox.strokeStyle = ox.fillStyle = s.keep ? '#ff0000' : '#0000ff';
-        ox.lineWidth = s.size * (k || 1);
-        ox.beginPath();
-        s.pts.forEach(([x, y], i) => (i ? ox.lineTo(x * (k || 1), y * (k || 1)) : ox.moveTo(x * (k || 1), y * (k || 1))));
-        if (s.pts.length === 1) {
-          ox.arc(s.pts[0][0] * (k || 1), s.pts[0][1] * (k || 1), (s.size * (k || 1)) / 2, 0, Math.PI * 2);
-          ox.fill();
-        } else ox.stroke();
-      });
+      paintStrokes(ox, strokes, k, win);
       ov = ox.getImageData(0, 0, W, H).data;
     }
-    const sx = w / W,
-      sy = h / H;
+    const sx = w / win.fullW,
+      sy = h / win.fullH;
     for (let y = 0; y < H; y++) {
-      const fy = clamp((y + 0.5) * sy - 0.5, 0, h - 1),
+      const fy = clamp((win.oy + (y + 0.5) / k) * sy - 0.5, 0, h - 1),
         y0 = Math.floor(fy),
         y1 = Math.min(h - 1, y0 + 1),
         ty = fy - y0;
       for (let x = 0; x < W; x++) {
         const j = (y * W + x) * 4;
         if (!d[j + 3]) continue;
-        const fx = clamp((x + 0.5) * sx - 0.5, 0, w - 1),
+        const fx = clamp((win.ox + (x + 0.5) / k) * sx - 0.5, 0, w - 1),
           x0 = Math.floor(fx),
           x1 = Math.min(w - 1, x0 + 1),
           tx = fx - x0,
@@ -7977,10 +8014,11 @@ document.addEventListener('DOMContentLoaded', () => {
       return;
     }
     const o = Object.assign(
-      { edge: 'natural', clean: true, specks: true, defringe: true, main: false, bg: 'checker', brush: 30 },
+      { edge: 'natural', clean: true, specks: true, defringe: true, main: false, bg: 'checker', brush: 30, shape: 'round' },
       MS.store.get('cutout', {}) || {}
     );
     if (!EDGES[o.edge]) o.edge = 'natural';
+    if (!['round', 'square', 'lasso'].includes(o.shape)) o.shape = 'round';
     const strokes = [];
     let tool = 'none',
       fields = null,
@@ -7991,7 +8029,10 @@ document.addEventListener('DOMContentLoaded', () => {
     const body = document.createElement('div');
     body.innerHTML = `
       <div class="co-wrap">
-        <div class="co-stage" id="coStage"><canvas id="coView"></canvas><div class="co-wait" id="coWait"><span class="ai-spin"></span><span id="coWaitT">Starting the AI…</span></div></div>
+        <div class="co-left">
+          <div class="co-stage" id="coStage"><canvas id="coView"></canvas><div class="co-wait" id="coWait"><span class="ai-spin"></span><span id="coWaitT">Starting the AI…</span></div></div>
+          <div class="co-zoom"><button class="btn sm" id="coZOut" data-tip="Zoom out">−</button><span id="coZPct">100%</span><button class="btn sm" id="coZIn" data-tip="Zoom in">+</button><button class="btn sm" id="coZFit">Fit</button><button class="btn sm" id="coZ1" data-tip="Actual pixels">100%</button><span class="hint">Wheel = zoom · Space or middle button + drag = move around · [ ] = brush size</span></div>
+        </div>
         <div class="co-side">
           <div class="co-grp"><label>Edge</label><span class="chips" id="coEdge">
             <span class="chip" data-v="sharp" data-tip="Crisp edges: products, logos, hard objects">Sharp</span>
@@ -8005,7 +8046,11 @@ document.addEventListener('DOMContentLoaded', () => {
             <span class="chip" data-v="keep" data-tip="Paint over parts that should stay">Keep</span>
             <span class="chip" data-v="remove" data-tip="Paint over parts that should go">Remove</span>
             <span class="chip" data-v="none">Off</span></span></div>
-          <div class="r"><label>Brush</label><input type="range" id="coBrush" min="2" max="200" value="${o.brush}" class="grow"></div>
+          <div class="co-grp"><label>Brush shape</label><span class="chips" id="coShape">
+            <span class="chip" data-v="round">● Round</span>
+            <span class="chip" data-v="square">■ Square</span>
+            <span class="chip" data-v="lasso" data-tip="Draw round an area: it is all kept or removed at once">✎ Lasso</span></span></div>
+          <div class="r"><label>Brush</label><input type="range" id="coBrush" min="2" max="300" value="${o.brush}" class="grow"></div>
           <div class="tb-row fill"><button class="btn sm" id="coUndo"><i data-i="undo"></i>Undo stroke</button><button class="btn sm" id="coClear">Clear touch-ups</button></div>
           <div class="co-grp"><label>Preview on</label><span class="co-bgs" id="coBgs">${BGS.map(([v, n]) => `<button class="co-bg" data-v="${v}" title="${esc(n)}" style="${v === 'checker' ? '' : 'background:' + v}"></button>`).join('')}</span></div>
           <button class="btn sm" id="coOrig">Hold to see the original</button>
@@ -8020,6 +8065,9 @@ document.addEventListener('DOMContentLoaded', () => {
       onClose: () => {
         dlg = null;
         busy(null);
+        if (ro) ro.disconnect();
+        document.removeEventListener('keydown', onKey, true);
+        document.removeEventListener('keyup', onKeyUp, true);
       },
       buttons: [
         { spacer: true },
@@ -8030,10 +8078,47 @@ document.addEventListener('DOMContentLoaded', () => {
     const view = $('#coView', body),
       stage = $('#coStage', body),
       go = $('#coGo');
-    view.width = prevSrc.width;
-    view.height = prevSrc.height;
-    view.getContext('2d').drawImage(prevSrc, 0, 0);
     go.disabled = true;
+    // the view: z = screen px per picture px, (vx, vy) = picture point at the view's top-left corner
+    const SW = src.width,
+      SH = src.height;
+    let z = 1,
+      vx = 0,
+      vy = 0,
+      fitted = false,
+      mouse = null,
+      panning = null,
+      spaceDown = false,
+      cur = null;
+    const dpr = () => Math.min(2, window.devicePixelRatio || 1);
+    const fitZ = () => Math.min(stage.clientWidth / SW, stage.clientHeight / SH);
+    function fit() {
+      z = fitZ();
+      vx = (SW - stage.clientWidth / z) / 2;
+      vy = (SH - stage.clientHeight / z) / 2;
+      draw();
+    }
+    function zoomAt(nz, cx, cy) {
+      nz = clamp(nz, fitZ() * 0.5, 16);
+      const px = vx + cx / z,
+        py = vy + cy / z;
+      z = nz;
+      vx = px - cx / z;
+      vy = py - cy / z;
+      draw();
+    }
+    const sizeView = () => {
+      const r = dpr();
+      view.width = Math.max(1, Math.round(stage.clientWidth * r));
+      view.height = Math.max(1, Math.round(stage.clientHeight * r));
+      if (!fitted && stage.clientWidth > 10) {
+        fitted = true;
+        fit();
+      } else draw();
+    };
+    const ro = window.ResizeObserver ? new ResizeObserver(sizeView) : null;
+    if (ro) ro.observe(stage);
+    else setTimeout(sizeView, 50);
     const save = () =>
       MS.store.set('cutout', {
         edge: o.edge,
@@ -8043,10 +8128,12 @@ document.addEventListener('DOMContentLoaded', () => {
         main: o.main,
         bg: o.bg,
         brush: o.brush,
+        shape: o.shape,
       });
     function ui() {
       $$('#coEdge .chip', body).forEach(c => c.classList.toggle('active', c.dataset.v === o.edge));
       $$('#coTool .chip', body).forEach(c => c.classList.toggle('active', c.dataset.v === tool));
+      $$('#coShape .chip', body).forEach(c => c.classList.toggle('active', c.dataset.v === o.shape));
       $$('#coBgs .co-bg', body).forEach(c => c.classList.toggle('active', c.dataset.v === o.bg));
       $('#coClean', body).checked = o.clean;
       $('#coSpecks', body).checked = o.specks;
@@ -8054,17 +8141,64 @@ document.addEventListener('DOMContentLoaded', () => {
       $('#coMain', body).checked = o.main;
       stage.classList.toggle('checker', o.bg === 'checker');
       stage.style.background = o.bg === 'checker' ? '' : o.bg;
-      view.style.cursor = tool === 'none' ? 'default' : 'crosshair';
+      view.style.cursor = panning ? 'grabbing' : spaceDown || tool === 'none' ? 'grab' : 'none';
     }
     let raf = 0;
     function draw() {
       cancelAnimationFrame(raf);
-      raf = requestAnimationFrame(() => {
-        const x = view.getContext('2d');
-        x.clearRect(0, 0, view.width, view.height);
-        if (showOrig || !fields) x.drawImage(prevSrc, 0, 0);
-        else x.drawImage(render(prevSrc, fields, o, strokes, pk), 0, 0);
-      });
+      raf = requestAnimationFrame(paint);
+    }
+    function paint() {
+      const x = view.getContext('2d'),
+        r = dpr(),
+        k = z * r;
+      x.setTransform(1, 0, 0, 1, 0, 0);
+      x.clearRect(0, 0, view.width, view.height);
+      $('#coZPct', body).textContent = Math.round(z * 100) + '%';
+      // only the part of the picture on screen is drawn, at screen resolution, so zoomed-in views are sharp
+      const rx = Math.max(0, Math.floor(vx)),
+        ry = Math.max(0, Math.floor(vy)),
+        rx2 = Math.min(SW, Math.ceil(vx + view.width / k)),
+        ry2 = Math.min(SH, Math.ceil(vy + view.height / k));
+      if (rx2 > rx && ry2 > ry) {
+        const ww = Math.max(1, Math.round((rx2 - rx) * k)),
+          wh = Math.max(1, Math.round((ry2 - ry) * k)),
+          win = canvas(ww, wh),
+          wx = ctx2(win);
+        wx.imageSmoothingQuality = 'high';
+        wx.imageSmoothingEnabled = k < 2; // past 200 % show the real pixels
+        if (k <= pk * 1.05) wx.drawImage(prevSrc, rx * pk, ry * pk, (rx2 - rx) * pk, (ry2 - ry) * pk, 0, 0, ww, wh);
+        else wx.drawImage(src, rx, ry, rx2 - rx, ry2 - ry, 0, 0, ww, wh);
+        const out = showOrig || !fields ? win : render(win, fields, o, strokes, ww / (rx2 - rx), { ox: rx, oy: ry, fullW: SW, fullH: SH });
+        x.imageSmoothingEnabled = false;
+        x.drawImage(out, (rx - vx) * k, (ry - vy) * k);
+      }
+      // brush outline and the lasso being drawn
+      x.setTransform(r, 0, 0, r, 0, 0);
+      x.lineWidth = 1.5;
+      if (cur && cur.shape === 'lasso' && cur.pts.length > 1) {
+        x.strokeStyle = cur.keep ? '#22d36b' : '#ff4d4d';
+        x.setLineDash([6, 4]);
+        x.beginPath();
+        cur.pts.forEach(([px, py], i) => (i ? x.lineTo((px - vx) * z, (py - vy) * z) : x.moveTo((px - vx) * z, (py - vy) * z)));
+        x.closePath();
+        x.stroke();
+        x.setLineDash([]);
+      }
+      if (mouse && tool !== 'none' && !panning && !spaceDown) {
+        const [mx, my] = mouse;
+        x.strokeStyle = tool === 'keep' ? '#22d36b' : '#ff4d4d';
+        x.beginPath();
+        if (o.shape === 'square') x.rect(mx - o.brush / 2, my - o.brush / 2, o.brush, o.brush);
+        else if (o.shape === 'round') x.arc(mx, my, o.brush / 2, 0, Math.PI * 2);
+        else {
+          x.moveTo(mx - 7, my);
+          x.lineTo(mx + 7, my);
+          x.moveTo(mx, my - 7);
+          x.lineTo(mx, my + 7);
+        }
+        x.stroke();
+      }
     }
     function resolve() {
       if (!pred) return;
@@ -8136,6 +8270,7 @@ document.addEventListener('DOMContentLoaded', () => {
     $('#coBrush', body).addEventListener('input', e => {
       o.brush = +e.target.value;
       save();
+      draw();
     });
     $('#coUndo', body).addEventListener('click', () => {
       strokes.pop();
@@ -8159,26 +8294,109 @@ document.addEventListener('DOMContentLoaded', () => {
       };
     orig.addEventListener('pointerdown', hold(true));
     ['pointerup', 'pointerleave'].forEach(t => orig.addEventListener(t, hold(false)));
+    $('#coShape', body).addEventListener('click', e => {
+      const c = e.target.closest('.chip');
+      if (!c) return;
+      o.shape = c.dataset.v;
+      if (tool === 'none') tool = 'keep';
+      save();
+      ui();
+    });
+    const mid = () => [stage.clientWidth / 2, stage.clientHeight / 2];
+    $('#coZIn', body).addEventListener('click', () => zoomAt(z * 1.5, ...mid()));
+    $('#coZOut', body).addEventListener('click', () => zoomAt(z / 1.5, ...mid()));
+    $('#coZFit', body).addEventListener('click', fit);
+    $('#coZ1', body).addEventListener('click', () => zoomAt(1, ...mid()));
+    view.addEventListener(
+      'wheel',
+      e => {
+        e.preventDefault();
+        const r = view.getBoundingClientRect();
+        zoomAt(z * Math.pow(1.0015, -e.deltaY), e.clientX - r.left, e.clientY - r.top);
+      },
+      { passive: false }
+    );
     // painting touch-ups (stored in the full picture's pixels)
-    let cur = null;
     const at = e => {
       const r = view.getBoundingClientRect();
-      return [(((e.clientX - r.left) / r.width) * view.width) / pk, (((e.clientY - r.top) / r.height) * view.height) / pk];
+      return [vx + (e.clientX - r.left) / z, vy + (e.clientY - r.top) / z];
     };
     view.addEventListener('pointerdown', e => {
-      if (tool === 'none' || !fields) return;
       view.setPointerCapture(e.pointerId);
-      const r = view.getBoundingClientRect();
-      cur = { keep: tool === 'keep', size: (o.brush * view.width) / r.width / pk, pts: [at(e)] };
-      strokes.push(cur);
+      if (e.button === 1 || spaceDown || tool === 'none' || !fields) {
+        e.preventDefault();
+        panning = { x: e.clientX, y: e.clientY, vx, vy };
+        ui();
+        return;
+      }
+      if (e.button !== 0) return;
+      cur = { keep: tool === 'keep', shape: o.shape, size: o.brush / z, pts: [at(e)] };
+      if (o.shape !== 'lasso') strokes.push(cur);
       draw();
     });
     view.addEventListener('pointermove', e => {
-      if (!cur) return;
-      cur.pts.push(at(e));
+      const r = view.getBoundingClientRect();
+      mouse = [e.clientX - r.left, e.clientY - r.top];
+      if (panning) {
+        vx = panning.vx - (e.clientX - panning.x) / z;
+        vy = panning.vy - (e.clientY - panning.y) / z;
+      } else if (cur) cur.pts.push(at(e));
       draw();
     });
-    ['pointerup', 'pointercancel'].forEach(t => view.addEventListener(t, () => (cur = null)));
+    const endPtr = () => {
+      if (cur && cur.shape === 'lasso' && cur.pts.length > 2) strokes.push(cur);
+      cur = null;
+      if (panning) {
+        panning = null;
+        ui();
+      }
+      draw();
+    };
+    ['pointerup', 'pointercancel'].forEach(t => view.addEventListener(t, endPtr));
+    view.addEventListener('pointerleave', () => {
+      mouse = null;
+      draw();
+    });
+    function onKey(e) {
+      if (!dlg || (e.target.matches && e.target.matches('input[type=number], input[type=text], textarea'))) return;
+      if (e.code === 'Space') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!spaceDown) {
+          spaceDown = true;
+          ui();
+          draw();
+        }
+      } else if (e.key === '[' || e.key === ']') {
+        e.stopPropagation();
+        o.brush = clamp(Math.round(o.brush * (e.key === ']' ? 1.2 : 1 / 1.2)), 2, 300);
+        $('#coBrush', body).value = o.brush;
+        if (MS.fillRange) MS.fillRange($('#coBrush', body));
+        save();
+        draw();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+        e.preventDefault();
+        e.stopPropagation();
+        strokes.pop();
+        draw();
+      } else if (e.key === '+' || e.key === '=') {
+        e.stopPropagation();
+        zoomAt(z * 1.5, ...mid());
+      } else if (e.key === '-') {
+        e.stopPropagation();
+        zoomAt(z / 1.5, ...mid());
+      }
+    }
+    function onKeyUp(e) {
+      if (e.code === 'Space' && spaceDown) {
+        e.stopPropagation();
+        spaceDown = false;
+        ui();
+        draw();
+      }
+    }
+    document.addEventListener('keydown', onKey, true);
+    document.addEventListener('keyup', onKeyUp, true);
 
     function apply() {
       if (!fields) return false;
@@ -8811,6 +9029,765 @@ document.addEventListener('DOMContentLoaded', () => {
     },
     true
   );
+})();
+
+;
+/* js/stretch.js */
+/* Imagination Studio - Stretch tool.
+   1. Drag a box over the part of the design to stretch.  2. Click OK (or press Enter).  3. Grab inside the box and drag:
+   the side of the box nearest where you grabbed follows the mouse, so the part inside the box stretches (or squashes) and
+   whatever is past that side moves along with it. Left / right stretches sideways, up / down makes it taller; Alt = both ways.
+   - Elements wholly inside the box, or wholly past its moving side, are only scaled / moved: they stay fully editable (text stays text).
+   - Elements that cross a side of the box are rebuilt as vector outlines: every line and curve is split exactly where it crosses
+     the side, so the stretch is sharp at any size. Text crossing a side becomes outlines (Ctrl+Z gets the text back).
+   - Pictures, and anything that cannot become outlines, are stretched as pictures in nine pieces (like a 9-slice).
+   Like a picture stretched in slices, everything level with the box moves with it: a sideways stretch affects the box's rows
+   (from the top to the bottom of the box, across the whole page), a taller / shorter stretch its columns.
+   If some elements were selected when you clicked OK, only those are changed. */
+(function () {
+  'use strict';
+  const MS = window.MS,
+    S = MS.S;
+  const { $, toast, clamp } = MS;
+  const T = MS.tools;
+  if (!T) return;
+  const cv = () => MS.canvas;
+  const U = fabric.util;
+
+  let step = 'off', // off | pick | confirm | pull
+    box = null, // {x0, y0, x1, y1} in document px
+    drag = null, // rubber band while picking
+    pull = null, // the drag in progress
+    picked = null, // ids of the elements that were selected when OK was clicked
+    card = null,
+    pickId = 0;
+
+  /* ---------------- on-screen instructions ---------------- */
+  function showCard() {
+    if (!card) {
+      card = document.createElement('div');
+      card.className = 'st-card';
+      ($('#vp') || document.body).appendChild(card);
+      card.addEventListener('pointerdown', e => e.stopPropagation());
+      card.addEventListener('click', e => {
+        const b = e.target.closest('[data-a]');
+        if (!b) return;
+        const a = b.dataset.a;
+        if (a === 'ok') confirm();
+        else if (a === 'redo') restart();
+        else if (a === 'done' || a === 'cancel') T.set('move');
+      });
+    }
+    const n = (k, txt) => `<span class="st-n${step === k ? ' on' : ''}">${txt}</span>`;
+    const steps = `<div class="st-steps">${n('pick', '1 Pick the area')}${n('confirm', '2 OK')}${n('pull', '3 Drag to stretch')}</div>`;
+    let msg = '',
+      btns = '';
+    if (step === 'pick') {
+      msg = 'Drag a box over the part you want to stretch.';
+      btns = '<button class="btn sm" data-a="cancel">Cancel</button>';
+    } else if (step === 'confirm') {
+      msg = 'Is that the right area? Drag again to redraw it, then click OK.';
+      btns = '<button class="btn sm" data-a="cancel">Cancel</button><button class="btn sm primary" data-a="ok">OK</button>';
+    } else if (step === 'pull') {
+      msg =
+        'Grab inside the blue box and drag. Left / right stretches it wider or narrower, up / down taller or shorter. Hold Alt to stretch both ways at once.';
+      btns = '<button class="btn sm" data-a="redo">New area</button><button class="btn sm primary" data-a="done">Done</button>';
+    }
+    card.innerHTML = `<div class="st-h"><b>Stretch</b>${steps}</div><div class="st-msg">${msg}</div><div class="st-b">${btns}</div>`;
+    MS.hint('Stretch: ' + msg + ' · Esc = cancel');
+  }
+  function hideCard() {
+    if (card) card.remove();
+    card = null;
+  }
+
+  /* ---------------- the box on screen ---------------- */
+  MS.on('overlay', x => {
+    if (step === 'off') return;
+    const v = S.view,
+      r = drag || box;
+    if (!r) return;
+    const sx = X => v.x + X * v.z,
+      sy = Y => v.y + Y * v.z;
+    let x0 = sx(Math.min(r.x0, r.x1)),
+      x1 = sx(Math.max(r.x0, r.x1)),
+      y0 = sy(Math.min(r.y0, r.y1)),
+      y1 = sy(Math.max(r.y0, r.y1));
+    if (pull && pull.nb) {
+      x0 = sx(pull.nb.x0);
+      x1 = sx(pull.nb.x1);
+      y0 = sy(pull.nb.y0);
+      y1 = sy(pull.nb.y1);
+    }
+    x.save();
+    x.fillStyle = step === 'pull' ? 'rgba(91,140,255,.16)' : 'rgba(91,140,255,.22)';
+    x.fillRect(x0, y0, x1 - x0, y1 - y0);
+    x.strokeStyle = '#5b8cff';
+    x.lineWidth = 1.5;
+    x.setLineDash(step === 'pull' ? [] : [6, 4]);
+    x.strokeRect(x0 + 0.5, y0 + 0.5, x1 - x0, y1 - y0);
+    x.setLineDash([]);
+    if (step === 'pull') {
+      // arrows on all four sides: the side you grab nearest moves
+      x.fillStyle = '#5b8cff';
+      const tri = (cx, cy, dx, dy) => {
+        x.beginPath();
+        x.moveTo(cx + dx * 9, cy + dy * 9);
+        x.lineTo(cx - dy * 6, cy + dx * 6);
+        x.lineTo(cx + dy * 6, cy - dx * 6);
+        x.closePath();
+        x.fill();
+      };
+      const mx = (x0 + x1) / 2,
+        my = (y0 + y1) / 2;
+      tri(x1 + 4, my, 1, 0);
+      tri(x0 - 4, my, -1, 0);
+      tri(mx, y0 - 4, 0, -1);
+      tri(mx, y1 + 4, 0, 1);
+    }
+    x.restore();
+  });
+
+  /* ---------------- the stretch itself: a piecewise-linear map per axis ---------------- */
+  // cell: 0 = before the box, 1 = inside, 2 = past it
+  function axisMap(a0, a1, moveHigh, d) {
+    const W = a1 - a0;
+    if (moveHigh) {
+      const n1 = Math.max(a0 + 1, a1 + d),
+        k = (n1 - a0) / W;
+      return { f: [v => v, v => a0 + (v - a0) * k, v => v + (n1 - a1)], k: [1, k, 1], n0: a0, n1 };
+    }
+    const n0 = Math.min(a1 - 1, a0 + d),
+      k = (a1 - n0) / W;
+    return { f: [v => v + (n0 - a0), v => a1 - (a1 - v) * k, v => v], k: [1, k, 1], n0, n1: a1 };
+  }
+  const cellOf = (v, a0, a1) => (v < a0 ? 0 : v > a1 ? 2 : 1);
+
+  /* ---------------- elements -> outlines in document space ---------------- */
+  const K = 0.5522847498;
+  function ellipseCmds(rx, ry) {
+    return [
+      { type: 'M', x: rx, y: 0 },
+      { type: 'C', x1: rx, y1: ry * K, x2: rx * K, y2: ry, x: 0, y: ry },
+      { type: 'C', x1: -rx * K, y1: ry, x2: -rx, y2: ry * K, x: -rx, y: 0 },
+      { type: 'C', x1: -rx, y1: -ry * K, x2: -rx * K, y2: -ry, x: 0, y: -ry },
+      { type: 'C', x1: rx * K, y1: -ry, x2: rx, y2: -ry * K, x: rx, y: 0 },
+      { type: 'Z' },
+    ];
+  }
+  function polyCmds(pts, closed) {
+    const c = pts.map((p, i) => ({ type: i ? 'L' : 'M', x: p[0], y: p[1] }));
+    if (closed) c.push({ type: 'Z' });
+    return c;
+  }
+  function pathCmds(path, ox, oy) {
+    return (path || []).map(s => {
+      const t = s[0].toUpperCase();
+      if (t === 'M' || t === 'L') return { type: t, x: s[1] - ox, y: s[2] - oy };
+      if (t === 'Q') return { type: 'Q', x1: s[1] - ox, y1: s[2] - oy, x: s[3] - ox, y: s[4] - oy };
+      if (t === 'C') return { type: 'C', x1: s[1] - ox, y1: s[2] - oy, x2: s[3] - ox, y2: s[4] - oy, x: s[5] - ox, y: s[6] - oy };
+      return { type: 'Z' };
+    });
+  }
+  const isText = o => o.isType && (o.isType('text') || o.isType('i-text') || o.isType('textbox'));
+  const plainPaint = p => p == null || typeof p === 'string';
+  const fontCache = new Map();
+  function fontKey(o) {
+    return o.fontFamily + '|' + (o.fontWeight === 'bold' || +o.fontWeight >= 600 ? 'b' : '');
+  }
+  async function loadFonts(objs) {
+    const want = [];
+    const walk = o => {
+      if (isText(o)) want.push(o);
+      if (o._objects) o._objects.forEach(walk);
+    };
+    objs.forEach(walk);
+    for (const t of want) {
+      const k = fontKey(t);
+      if (fontCache.has(k)) continue;
+      const bold = k.endsWith('b');
+      fontCache.set(k, MS.loadFont ? await MS.loadFont(t.fontFamily, bold).catch(() => null) : null);
+    }
+  }
+  // the element's outline in its own drawing space, or null when it cannot be one (pictures, system fonts, gradients ...)
+  function localCmds(o) {
+    if (!plainPaint(o.fill) || !plainPaint(o.stroke)) return null;
+    const w = o.width || 0,
+      h = o.height || 0;
+    if (isText(o)) {
+      const f = fontCache.get(fontKey(o));
+      return f && MS.textGlyphCommands ? MS.textGlyphCommands(o, f) : null;
+    }
+    if (o.type === 'rect') {
+      const r = Math.min(o.rx || 0, w / 2, h / 2);
+      if (!r)
+        return polyCmds(
+          [
+            [-w / 2, -h / 2],
+            [w / 2, -h / 2],
+            [w / 2, h / 2],
+            [-w / 2, h / 2],
+          ],
+          true
+        );
+      const a = w / 2,
+        b = h / 2,
+        k = r * (1 - K);
+      return [
+        { type: 'M', x: -a + r, y: -b },
+        { type: 'L', x: a - r, y: -b },
+        { type: 'C', x1: a - k, y1: -b, x2: a, y2: -b + k, x: a, y: -b + r },
+        { type: 'L', x: a, y: b - r },
+        { type: 'C', x1: a, y1: b - k, x2: a - k, y2: b, x: a - r, y: b },
+        { type: 'L', x: -a + r, y: b },
+        { type: 'C', x1: -a + k, y1: b, x2: -a, y2: b - k, x: -a, y: b - r },
+        { type: 'L', x: -a, y: -b + r },
+        { type: 'C', x1: -a, y1: -b + k, x2: -a + k, y2: -b, x: -a + r, y: -b },
+        { type: 'Z' },
+      ];
+    }
+    if (o.type === 'ellipse') return ellipseCmds(o.rx, o.ry);
+    if (o.type === 'circle') return ellipseCmds(o.radius, o.radius);
+    if (o.type === 'triangle')
+      return polyCmds(
+        [
+          [0, -h / 2],
+          [w / 2, h / 2],
+          [-w / 2, h / 2],
+        ],
+        true
+      );
+    if ((o.type === 'polygon' || o.type === 'polyline') && o.points) {
+      const off = o.pathOffset || { x: 0, y: 0 };
+      return polyCmds(
+        o.points.map(p => [p.x - off.x, p.y - off.y]),
+        o.type === 'polygon'
+      );
+    }
+    if (o.type === 'path' && o.path) {
+      const off = o.pathOffset || { x: 0, y: 0 };
+      return pathCmds(o.path, off.x, off.y);
+    }
+    if (o.type === 'line') {
+      const p = o.calcLinePoints();
+      return polyCmds(
+        [
+          [p.x1, p.y1],
+          [p.x2, p.y2],
+        ],
+        false
+      );
+    }
+    return null;
+  }
+  // commands -> list of segments in document space: {M:[x,y]} starts, {pts:[[x,y]...]} line / quad / cubic, {Z:true}
+  function toSegs(cmds, m) {
+    const P = (x, y) => [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]];
+    const segs = [];
+    let cur = null,
+      start = null;
+    cmds.forEach(c => {
+      if (c.type === 'M') {
+        cur = start = P(c.x, c.y);
+        segs.push({ M: cur });
+      } else if (!cur) return;
+      else if (c.type === 'L') {
+        const e = P(c.x, c.y);
+        segs.push({ pts: [cur, e] });
+        cur = e;
+      } else if (c.type === 'Q') {
+        const e = P(c.x, c.y);
+        segs.push({ pts: [cur, P(c.x1, c.y1), e] });
+        cur = e;
+      } else if (c.type === 'C') {
+        const e = P(c.x, c.y);
+        segs.push({ pts: [cur, P(c.x1, c.y1), P(c.x2, c.y2), e] });
+        cur = e;
+      } else if (c.type === 'Z') {
+        segs.push({ Z: true });
+        cur = start;
+      }
+    });
+    return segs;
+  }
+  // de Casteljau: split a line / quad / cubic at t
+  function splitAt(pts, t) {
+    const L = [pts[0]],
+      R = [pts[pts.length - 1]];
+    let cur = pts;
+    while (cur.length > 1) {
+      const nx = [];
+      for (let i = 0; i < cur.length - 1; i++)
+        nx.push([cur[i][0] + (cur[i + 1][0] - cur[i][0]) * t, cur[i][1] + (cur[i + 1][1] - cur[i][1]) * t]);
+      L.push(nx[0]);
+      R.unshift(nx[nx.length - 1]);
+      cur = nx;
+    }
+    return [L, R];
+  }
+  function evalAt(pts, t) {
+    return splitAt(pts, t)[0].slice(-1)[0];
+  }
+  // parameters where the segment crosses any of the box's sides
+  function crossings(pts, b) {
+    const ts = [];
+    const lines = [
+      [0, b.x0],
+      [0, b.x1],
+      [1, b.y0],
+      [1, b.y1],
+    ];
+    const N = pts.length === 2 ? 1 : 24;
+    lines.forEach(([ax, v]) => {
+      let pt = 0,
+        pv = pts[0][ax] - v;
+      for (let i = 1; i <= N; i++) {
+        const t = i / N,
+          cvv = (pts.length === 2 ? pts[1][ax] : evalAt(pts, t)[ax]) - v;
+        if ((pv < 0 && cvv > 0) || (pv > 0 && cvv < 0)) {
+          let lo = pt,
+            hi = t;
+          if (pts.length === 2) ts.push(pv / (pv - cvv));
+          else {
+            for (let k = 0; k < 40; k++) {
+              const mid = (lo + hi) / 2,
+                mv = evalAt(pts, mid)[ax] - v;
+              if (mv < 0 === pv < 0) lo = mid;
+              else hi = mid;
+            }
+            ts.push((lo + hi) / 2);
+          }
+        }
+        pt = t;
+        pv = cvv;
+      }
+    });
+    return ts.filter(t => t > 1e-6 && t < 1 - 1e-6).sort((a, b2) => a - b2);
+  }
+  // split every segment where it crosses a side of the box, so each piece lies in one cell of the map
+  function splitSegs(segs, b) {
+    const out = [];
+    segs.forEach(s => {
+      if (!s.pts) return out.push(s);
+      const ts = crossings(s.pts, b);
+      let rest = s.pts,
+        done = 0;
+      ts.forEach(t => {
+        const [l, r] = splitAt(rest, (t - done) / (1 - done));
+        out.push({ pts: l });
+        rest = r;
+        done = t;
+      });
+      out.push({ pts: rest });
+    });
+    return out;
+  }
+  function mapSegs(segs, b, mx, my) {
+    const cx = p => (mx ? cellOf(p[0], b.x0, b.x1) : 1),
+      cy = p => (my ? cellOf(p[1], b.y0, b.y1) : 1);
+    const ap = (p, i, j) => [mx ? mx.f[i](p[0]) : p[0], my ? my.f[j](p[1]) : p[1]];
+    let d = '';
+    const f = n => +n.toFixed(3);
+    segs.forEach(s => {
+      if (s.M) {
+        const q = ap(s.M, cx(s.M), cy(s.M));
+        d += 'M ' + f(q[0]) + ' ' + f(q[1]) + ' ';
+      } else if (s.Z) d += 'Z ';
+      else {
+        const mid = evalAt(s.pts, 0.5),
+          i = cx(mid),
+          j = cy(mid),
+          q = s.pts.map(p => ap(p, i, j));
+        if (q.length === 2) d += 'L ' + f(q[1][0]) + ' ' + f(q[1][1]) + ' ';
+        else if (q.length === 3)
+          d +=
+            'Q ' +
+            q
+              .slice(1)
+              .map(p => f(p[0]) + ' ' + f(p[1]))
+              .join(' ') +
+            ' ';
+        else
+          d +=
+            'C ' +
+            q
+              .slice(1)
+              .map(p => f(p[0]) + ' ' + f(p[1]))
+              .join(' ') +
+            ' ';
+      }
+    });
+    return d;
+  }
+
+  /* ---------------- preparing the elements for one drag ---------------- */
+  const COPY = [
+    'opacity',
+    'globalCompositeOperation',
+    'name',
+    'visible',
+    'shadow',
+    'strokeLineJoin',
+    'strokeLineCap',
+    'strokeDashArray',
+    'paintFirst',
+  ];
+  function styleOf(o) {
+    const s = { fill: o.fill == null ? null : o.fill, stroke: o.stroke || null, fillRule: 'nonzero' };
+    COPY.forEach(k => {
+      if (o[k] !== undefined) s[k] = o[k];
+    });
+    if (isText(o)) {
+      // text strokes are not scaled with the outline, keep them uniform
+      s.strokeWidth = o.strokeWidth || 0;
+      s.strokeUniform = true;
+    } else {
+      const sc = o.getObjectScaling ? o.getObjectScaling() : { scaleX: 1, scaleY: 1 };
+      s.strokeWidth = (o.strokeWidth || 0) * (o.strokeUniform ? 1 : Math.sqrt(Math.abs(sc.scaleX * sc.scaleY)));
+      s.strokeUniform = true;
+    }
+    return s;
+  }
+  // a vector plan for o (and its children): [{segs, style}] or null if any part cannot be outlines
+  function vectorPlan(o) {
+    if (o._objects) {
+      const parts = [];
+      for (const k of o._objects) {
+        if (k.visible === false) continue;
+        const p = vectorPlan(k);
+        if (!p) return null;
+        p.forEach(x => {
+          if (!x.style.fill || x.style.fill === '') x.style.fill = k.fill;
+        });
+        parts.push(...p);
+      }
+      return parts;
+    }
+    const c = localCmds(o);
+    if (!c) return null;
+    return [{ segs: toSegs(c, o.calcTransformMatrix()), style: styleOf(o) }];
+  }
+  function rasterPlan(o) {
+    const br = o.getBoundingRect(true, true);
+    let m = o.type === 'image' ? 1 / Math.max(0.05, Math.min(Math.abs(o.scaleX), Math.abs(o.scaleY))) : 2;
+    m = clamp(m, 0.5, 4);
+    while (Math.max(br.width, br.height) * m > 5000 && m > 0.1) m *= 0.8;
+    const el = o.toCanvasElement({ multiplier: m, enableRetinaScaling: false });
+    return { el, br: { left: br.left, top: br.top, width: br.width, height: br.height }, m };
+  }
+  function bboxOf(o) {
+    const r = o.getBoundingRect(true, true);
+    return { x0: r.left, y0: r.top, x1: r.left + r.width, y1: r.top + r.height };
+  }
+  function candidates() {
+    const c = cv(),
+      ok = o =>
+        o.visible !== false && !o.__isBackground && !o.__cropPreview && !(o.lockMovementX && o.lockMovementY && o.selectable === false);
+    const hit = c.getObjects().filter(o => {
+      if (!ok(o)) return false;
+      const r = bboxOf(o);
+      return (r.y1 > box.y0 && r.y0 < box.y1) || (r.x1 > box.x0 && r.x0 < box.x1);
+    });
+    if (picked && picked.size) {
+      const mine = hit.filter(o => picked.has(o.__stretchPick));
+      if (mine.length) return mine;
+    }
+    return hit;
+  }
+
+  /* ---------------- pointer steps ---------------- */
+  function restart() {
+    step = 'pick';
+    box = null;
+    drag = null;
+    pull = null;
+    picked = null;
+    showCard();
+    MS.redrawOverlay();
+  }
+  function confirm() {
+    if (!box) return;
+    const sel = cv()
+      .getActiveObjects()
+      .filter(o => !o.__isBackground);
+    picked = null;
+    if (sel.length) {
+      pickId++;
+      picked = new Set([pickId]);
+      sel.forEach(o => (o.__stretchPick = pickId));
+    }
+    cv().discardActiveObject();
+    const n = candidates().length;
+    if (!n) {
+      toast('Nothing is inside that area. Drag a box over part of your design.');
+      restart();
+      return;
+    }
+    step = 'pull';
+    loadFonts(candidates()); // fonts for any text crossing the box, so the first drag is instant
+    showCard();
+    MS.redrawOverlay();
+    cv().requestRenderAll();
+  }
+
+  async function startPull(p, e, token) {
+    const objs = candidates();
+    if (!objs.length) {
+      toast('Nothing is inside the box any more. Click New area.');
+      return;
+    }
+    await loadFonts(objs);
+    if (pull !== token) return; // released (or cancelled) while the fonts were loading
+    const c = cv(),
+      cxm = (box.x0 + box.x1) / 2,
+      cym = (box.y0 + box.y1) / 2;
+    const items = objs.map(o => {
+      const r = bboxOf(o),
+        inX = [cellOf(r.x0 + 0.01, box.x0, box.x1), cellOf(r.x1 - 0.01, box.x0, box.x1)],
+        inY = [cellOf(r.y0 + 0.01, box.y0, box.y1), cellOf(r.y1 - 0.01, box.y0, box.y1)];
+      const rowBand = r.y1 > box.y0 && r.y0 < box.y1, // level with the box: a sideways stretch applies
+        colBand = r.x1 > box.x0 && r.x0 < box.x1; // above / below it: a taller / shorter stretch applies
+      const it = { o, idx: c.getObjects().indexOf(o), m0: o.calcTransformMatrix(), cellX: inX, cellY: inY, rowBand, colBand };
+      if ((rowBand && inX[0] !== inX[1]) || (colBand && inY[0] !== inY[1])) {
+        const plan = vectorPlan(o);
+        if (plan) it.vec = plan.map(x => ({ segs: splitSegs(x.segs, box), style: x.style }));
+        else it.ras = rasterPlan(o);
+      }
+      return it;
+    });
+    pull = {
+      g: { x: p.x, y: p.y },
+      hiX: p.x >= cxm,
+      hiY: p.y >= cym,
+      axis: null,
+      items,
+      previews: [],
+      nb: Object.assign({}, box),
+      moved: false,
+    };
+  }
+  function buildPreview(it, mx, my) {
+    if (it.vec) {
+      const paths = it.vec.map(v => {
+        const d = mapSegs(v.segs, box, mx, my);
+        return new fabric.Path(d, Object.assign({}, v.style, { objectCaching: false }));
+      });
+      let o = paths.length === 1 ? paths[0] : new fabric.Group(paths, { objectCaching: false });
+      if (paths.length !== 1) {
+        COPY.forEach(k => {
+          if (it.o[k] !== undefined && k !== 'fill') o[k] = it.o[k];
+        });
+      }
+      if (it.o.__fx) o.__fx = JSON.parse(JSON.stringify(it.o.__fx));
+      if (o.__wire) delete o.__wire;
+      o.name = it.o.name;
+      return o;
+    }
+    // picture: nine pieces, each scaled by its own cell of the map
+    const { el, br, m } = it.ras,
+      X = [br.left, br.left + br.width],
+      Y = [br.top, br.top + br.height],
+      xs = [X[0], ...[box.x0, box.x1].filter(v => v > X[0] && v < X[1]), X[1]],
+      ys = [Y[0], ...[box.y0, box.y1].filter(v => v > Y[0] && v < Y[1]), Y[1]];
+    const fx = v => (mx ? mx.f[cellOf(v, box.x0, box.x1)](v) : v),
+      fy = v => (my ? my.f[cellOf(v, box.y0, box.y1)](v) : v);
+    // map the column / row edges (an edge on a side of the box maps the same from either cell)
+    const nxs = xs.map((v, i) => (i < xs.length - 1 ? fx(v + 1e-6) : fx(v - 1e-6))),
+      nys = ys.map((v, i) => (i < ys.length - 1 ? fy(v + 1e-6) : fy(v - 1e-6)));
+    const L = nxs[0],
+      Tp = nys[0],
+      W = Math.max(1, nxs[nxs.length - 1] - L),
+      H = Math.max(1, nys[nys.length - 1] - Tp);
+    const out = document.createElement('canvas');
+    out.width = Math.max(1, Math.round(W * m));
+    out.height = Math.max(1, Math.round(H * m));
+    const x = out.getContext('2d');
+    x.imageSmoothingQuality = 'high';
+    for (let i = 0; i < xs.length - 1; i++)
+      for (let j = 0; j < ys.length - 1; j++) {
+        const sx = (xs[i] - X[0]) * m,
+          sy = (ys[j] - Y[0]) * m,
+          sw = (xs[i + 1] - xs[i]) * m,
+          sh = (ys[j + 1] - ys[j]) * m;
+        if (sw < 0.5 || sh < 0.5) continue;
+        x.drawImage(el, sx, sy, sw, sh, (nxs[i] - L) * m, (nys[j] - Tp) * m, (nxs[i + 1] - nxs[i]) * m, (nys[j + 1] - nys[j]) * m);
+      }
+    const img = new fabric.Image(out, {
+      left: L,
+      top: Tp,
+      originX: 'left',
+      originY: 'top',
+      scaleX: 1 / m,
+      scaleY: 1 / m,
+      opacity: 1,
+      name: it.o.name,
+    });
+    img._isEraseCanvas = true;
+    return img;
+  }
+  function movePull(p, e) {
+    if (!pull) return;
+    let dx = p.x - pull.g.x,
+      dy = p.y - pull.g.y;
+    if (!pull.axis && Math.hypot(dx, dy) * S.view.z > 6) pull.axis = Math.abs(dx) >= Math.abs(dy) ? 'x' : 'y';
+    if (!pull.axis) return;
+    const both = e && e.altKey;
+    if (!both) {
+      if (pull.axis === 'x') dy = 0;
+      else dx = 0;
+    }
+    const mx = dx ? axisMap(box.x0, box.x1, pull.hiX, dx) : null,
+      my = dy ? axisMap(box.y0, box.y1, pull.hiY, dy) : null;
+    pull.nb = { x0: mx ? mx.n0 : box.x0, x1: mx ? mx.n1 : box.x1, y0: my ? my.n0 : box.y0, y1: my ? my.n1 : box.y1 };
+    pull.mx = mx;
+    pull.my = my;
+    pull.moved = true;
+    const c = cv();
+    pull.previews.forEach(o => c.remove(o));
+    pull.previews = [];
+    pull.items.forEach(it => {
+      const mxi = it.rowBand ? mx : null,
+        myi = it.colBand ? my : null;
+      if ((it.vec || it.ras) && (mxi || myi) && ((mxi && it.cellX[0] !== it.cellX[1]) || (myi && it.cellY[0] !== it.cellY[1]))) {
+        it.o.visible = false;
+        const pv = buildPreview(it, mxi, myi);
+        pv.selectable = pv.evented = false;
+        pv.__stretchPreview = true;
+        c.insertAt(pv, c.getObjects().indexOf(it.o) + 1);
+        pull.previews.push(pv);
+        it.pv = pv;
+      } else {
+        // wholly inside one cell: the map is just a scale + move there, so the element stays editable
+        it.o.visible = true;
+        it.pv = null;
+        const i = it.cellX[0],
+          j = it.cellY[0],
+          ax = mxi ? mxi.k[i] : 1,
+          bx = mxi ? mxi.f[i](0) : 0,
+          ay = myi ? myi.k[j] : 1,
+          by = myi ? myi.f[j](0) : 0;
+        U.applyTransformToObject(it.o, U.multiplyTransformMatrices([ax, 0, 0, ay, bx, by], it.m0));
+        it.o.setCoords();
+      }
+    });
+    c.requestRenderAll();
+    MS.redrawOverlay();
+  }
+  function endPull(cancelled) {
+    if (!pull) return;
+    const c = cv(),
+      P = pull;
+    pull = null;
+    if (cancelled || !P.moved) {
+      P.previews.forEach(o => c.remove(o));
+      P.items.forEach(it => {
+        it.o.visible = true;
+        U.applyTransformToObject(it.o, it.m0);
+        it.o.setCoords();
+      });
+      c.requestRenderAll();
+      MS.redrawOverlay();
+      return;
+    }
+    let outlined = 0;
+    P.items.forEach(it => {
+      if (!it.pv) return;
+      const idx = c.getObjects().indexOf(it.o);
+      c.remove(it.o);
+      c.remove(it.pv);
+      it.pv.selectable = it.pv.evented = true;
+      delete it.pv.__stretchPreview;
+      if (it.o.__stretchPick) it.pv.__stretchPick = it.o.__stretchPick;
+      c.insertAt(it.pv, Math.max(0, idx));
+      it.pv.setCoords();
+      if (isText(it.o) || (it.o._objects && it.o._objects.some(isText))) outlined++;
+    });
+    box = P.nb;
+    c.requestRenderAll();
+    MS.commit('Stretch');
+    MS.redrawOverlay();
+    if (outlined) toast('Text that crossed the edge of the box was turned into outlines so it could stretch. Ctrl+Z undoes it.', 4500);
+  }
+
+  T.reg({
+    id: 'stretch',
+    label: 'Stretch',
+    icon: 'stretch',
+    key: '',
+    lock: true,
+    cursor: 'crosshair',
+    hint: 'Stretch: drag a box over the part to stretch, click OK, then drag inside the box',
+    enter() {
+      restart();
+    },
+    exit() {
+      endPull(true);
+      step = 'off';
+      box = drag = null;
+      hideCard();
+      MS.redrawOverlay();
+    },
+    down(p, e) {
+      if (step === 'pick' || step === 'confirm') {
+        drag = { x0: p.x, y0: p.y, x1: p.x, y1: p.y };
+        MS.redrawOverlay();
+      } else if (step === 'pull' && !pull) {
+        const token = { pending: true };
+        pull = token;
+        startPull(p, e, token).catch(err => {
+          console.error(err);
+          pull = null;
+          toast('Could not stretch that: ' + ((err && err.message) || err));
+        });
+      }
+    },
+    move(p, e) {
+      if (drag) {
+        drag.x1 = p.x;
+        drag.y1 = p.y;
+        MS.redrawOverlay();
+      } else if (pull && !pull.pending) movePull(p, e);
+    },
+    up(p, e) {
+      if (drag) {
+        const b = { x0: Math.min(drag.x0, p.x), y0: Math.min(drag.y0, p.y), x1: Math.max(drag.x0, p.x), y1: Math.max(drag.y0, p.y) };
+        drag = null;
+        if ((b.x1 - b.x0) * S.view.z < 6 || (b.y1 - b.y0) * S.view.z < 6) {
+          toast('Drag a bigger box over the part you want to stretch.');
+          MS.redrawOverlay();
+          return;
+        }
+        box = b;
+        step = 'confirm';
+        showCard();
+        MS.redrawOverlay();
+      } else if (pull && pull.pending) {
+        // released before the elements were ready: nothing to do
+        pull = null;
+      } else if (pull) {
+        movePull(p, e);
+        endPull(false);
+      }
+    },
+  });
+  document.addEventListener(
+    'keydown',
+    e => {
+      if (step === 'off' || /^(INPUT|TEXTAREA|SELECT)$/.test((document.activeElement || {}).tagName || '')) return;
+      if (e.key === 'Enter' && step === 'confirm') {
+        e.preventDefault();
+        confirm();
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (pull) endPull(true);
+        else if (step === 'pull' || step === 'confirm') restart();
+        else T.set('move');
+      }
+    },
+    true
+  );
+  MS.stretch = { state: () => ({ step, box, pull: !!pull }), confirm, restart };
 })();
 
 ;
@@ -16128,7 +17105,66 @@ document.addEventListener('DOMContentLoaded', () => {
       ],
     },
   });
-  const KINDS = ['shadow', 'glow', 'outline', 'extrude', 'longshadow', 'echo', 'neon', 'split', 'ring2', 'cutout', 'round'];
+  // v4.31 - wireframe versions of the drop shadow and the 3D extrude: outlines only, no fill
+  Object.assign(FXDEF, {
+    wireshadow: {
+      label: 'Wireframe shadow',
+      icon: 'drop',
+      def: b => ({
+        on: true,
+        color: '#000000',
+        alpha: 85,
+        width: Math.max(1, Math.round(b * 0.006)),
+        depth: Math.max(3, Math.round(b * 0.05)),
+        angle: 45,
+        dash: 0,
+      }),
+      ctl: [
+        ['color', 'Colour'],
+        ['alpha', 'Opacity', 0, 100, 1, '%'],
+        ['width', 'Line width', 0.5, b => Math.max(40, b * 0.08), 0.5, 'px'],
+        ['depth', 'Distance', 0, b => Math.max(500, b * 1), 1, 'px'],
+        ['angle', 'Angle', 0, 360, 1, '°'],
+        ['dash', 'Dashes (0 = solid)', 0, b => Math.max(60, b * 0.1), 1, 'px'],
+      ],
+    },
+    wire3d: {
+      label: 'Wireframe 3D extrude',
+      icon: 'stroke',
+      def: b => ({
+        on: true,
+        color: '#2fd5ff',
+        width: Math.max(1, Math.round(b * 0.006)),
+        depth: Math.max(4, Math.round(b * 0.08)),
+        angle: 45,
+        slices: 0,
+        dash: 0,
+      }),
+      ctl: [
+        ['color', 'Colour'],
+        ['width', 'Line width', 0.5, b => Math.max(40, b * 0.08), 0.5, 'px'],
+        ['depth', 'Depth', 1, b => Math.max(400, b * 1.2), 1, 'px'],
+        ['angle', 'Angle', 0, 360, 1, '°'],
+        ['slices', 'Middle outlines', 0, 20, 1, ''],
+        ['dash', 'Dashes (0 = solid)', 0, b => Math.max(60, b * 0.1), 1, 'px'],
+      ],
+    },
+  });
+  const KINDS = [
+    'shadow',
+    'wireshadow',
+    'glow',
+    'outline',
+    'extrude',
+    'wire3d',
+    'longshadow',
+    'echo',
+    'neon',
+    'split',
+    'ring2',
+    'cutout',
+    'round',
+  ];
   // one-click looks: each switches every other effect off and sets the listed ones (b = the element's size)
   const LOOKS = {
     Sticker: {
@@ -16146,6 +17182,16 @@ document.addEventListener('DOMContentLoaded', () => {
       shadow: b => ({ color: '#000000', alpha: 100, blur: 0, depth: Math.round(b * 0.035), angle: 45 }),
     },
     Glitch: { split: b => ({ color: '#00e5ff', color2: '#ff2a6d', offset: Math.round(b * 0.03), angle: 0, alpha: 85 }) },
+    'Blueprint wireframe': {
+      wire3d: b => ({
+        color: '#4fc3ff',
+        width: Math.max(1, Math.round(b * 0.006)),
+        depth: Math.round(b * 0.12),
+        angle: 45,
+        slices: 0,
+        dash: 0,
+      }),
+    },
     'Flat long shadow': { longshadow: b => ({ color: '#1a1a1a', length: Math.round(b * 0.6), angle: 45, fade: 75 }) },
     'Speed trail': { echo: b => ({ copies: 6, dist: Math.round(b * 0.05), angle: 180, fade: 35 }) },
     'Gold glow': {
@@ -16346,6 +17392,234 @@ document.addEventListener('DOMContentLoaded', () => {
       ctx.restore();
     }
   }
+  /* ---- wireframe helpers: the element's outline as polylines in its own drawing space (for the corner lines of Wireframe 3D) ---- */
+  function flatten(cmds) {
+    // cmds: [{type, x, y, x1, y1, x2, y2}] (opentype style) -> arrays of points, one per closed / open contour
+    const out = [];
+    let cur = null,
+      px = 0,
+      py = 0;
+    const add = (x, y) => {
+      cur.push([x, y]);
+      px = x;
+      py = y;
+    };
+    cmds.forEach(c => {
+      if (c.type === 'M') {
+        cur = [];
+        out.push(cur);
+        add(c.x, c.y);
+      } else if (!cur) return;
+      else if (c.type === 'L') add(c.x, c.y);
+      else if (c.type === 'Q') {
+        const x0 = px,
+          y0 = py;
+        for (let i = 1; i <= 6; i++) {
+          const t = i / 6,
+            u = 1 - t;
+          add(u * u * x0 + 2 * u * t * c.x1 + t * t * c.x, u * u * y0 + 2 * u * t * c.y1 + t * t * c.y);
+        }
+      } else if (c.type === 'C') {
+        const x0 = px,
+          y0 = py;
+        for (let i = 1; i <= 8; i++) {
+          const t = i / 8,
+            u = 1 - t;
+          add(
+            u * u * u * x0 + 3 * u * u * t * c.x1 + 3 * u * t * t * c.x2 + t * t * t * c.x,
+            u * u * u * y0 + 3 * u * u * t * c.y1 + 3 * u * t * t * c.y2 + t * t * t * c.y
+          );
+        }
+      } else if (c.type === 'Z') cur.closed = true;
+    });
+    return out.filter(p => p.length > 1);
+  }
+  // fabric path array ([['M', x, y], ['C', ...]]) -> opentype-style commands
+  function fabricCmds(path, ox, oy) {
+    return (path || []).map(s => {
+      const t = s[0].toUpperCase();
+      if (t === 'M' || t === 'L') return { type: t, x: s[1] - ox, y: s[2] - oy };
+      if (t === 'Q') return { type: 'Q', x1: s[1] - ox, y1: s[2] - oy, x: s[3] - ox, y: s[4] - oy };
+      if (t === 'C') return { type: 'C', x1: s[1] - ox, y1: s[2] - oy, x2: s[3] - ox, y2: s[4] - oy, x: s[5] - ox, y: s[6] - oy };
+      return { type: 'Z' };
+    });
+  }
+  const isText = o => o.isType && (o.isType('text') || o.isType('i-text') || o.isType('textbox'));
+  function wireSig(o) {
+    return [
+      o.type,
+      o.width,
+      o.height,
+      o.rx,
+      o.ry,
+      o.radius,
+      o.text,
+      o.fontFamily,
+      o.fontSize,
+      o.fontWeight,
+      o.fontStyle,
+      o.charSpacing,
+      o.lineHeight,
+      o.textAlign,
+      o.path && o.path.length,
+      o.path && o.path.length && o.path[o.path.length - 1].join(','),
+      o.points && o.points.map(p => p.x + ',' + p.y).join(';'),
+      o._objects && o._objects.length,
+    ].join('|');
+  }
+  // contours of o in its own drawing space, or null while a font is still loading
+  function wireShape(o) {
+    const sig = wireSig(o);
+    if (o.__wire && o.__wire.sig === sig) return o.__wire.lines;
+    let lines = null;
+    const w = o.width || 0,
+      h = o.height || 0;
+    if (isText(o)) {
+      if (!(o.__wire && o.__wire.sig === sig && o.__wire.pending)) {
+        o.__wire = { sig, pending: true, lines: null };
+        const bold = o.fontWeight === 'bold' || +o.fontWeight >= 600;
+        (MS.loadFont ? MS.loadFont(o.fontFamily, bold) : Promise.resolve(null))
+          .then(f => {
+            if (!o.__wire || o.__wire.sig !== sig) return;
+            o.__wire = { sig, lines: f && MS.textGlyphCommands ? flatten(MS.textGlyphCommands(o, f)) : [] };
+            o.dirty = true;
+            if (o.canvas) o.canvas.requestRenderAll();
+          })
+          .catch(() => (o.__wire = { sig, lines: [] }));
+      }
+      return null;
+    }
+    if (o.type === 'rect') {
+      const r = Math.min(o.rx || 0, w / 2, h / 2);
+      if (r > 0) {
+        lines = [[]];
+        const seg = (cx, cy, a0) => {
+          for (let i = 0; i <= 6; i++) {
+            const a = a0 + (i / 6) * (Math.PI / 2);
+            lines[0].push([cx + r * Math.cos(a), cy + r * Math.sin(a)]);
+          }
+        };
+        seg(w / 2 - r, -h / 2 + r, -Math.PI / 2);
+        seg(w / 2 - r, h / 2 - r, 0);
+        seg(-w / 2 + r, h / 2 - r, Math.PI / 2);
+        seg(-w / 2 + r, -h / 2 + r, Math.PI);
+      } else
+        lines = [
+          [
+            [-w / 2, -h / 2],
+            [w / 2, -h / 2],
+            [w / 2, h / 2],
+            [-w / 2, h / 2],
+          ],
+        ];
+      lines[0].closed = true;
+    } else if (o.type === 'ellipse' || o.type === 'circle') {
+      const rx = o.type === 'circle' ? o.radius : o.rx,
+        ry = o.type === 'circle' ? o.radius : o.ry;
+      lines = [[]];
+      for (let i = 0; i < 64; i++) lines[0].push([rx * Math.cos((i / 64) * Math.PI * 2), ry * Math.sin((i / 64) * Math.PI * 2)]);
+      lines[0].closed = true;
+    } else if (o.type === 'triangle') {
+      lines = [
+        [
+          [0, -h / 2],
+          [w / 2, h / 2],
+          [-w / 2, h / 2],
+        ],
+      ];
+      lines[0].closed = true;
+    } else if ((o.type === 'polygon' || o.type === 'polyline') && o.points) {
+      const off = o.pathOffset || { x: 0, y: 0 };
+      lines = [o.points.map(p => [p.x - off.x, p.y - off.y])];
+      lines[0].closed = o.type === 'polygon';
+    } else if (o.type === 'path' && o.path) {
+      const off = o.pathOffset || { x: 0, y: 0 };
+      lines = flatten(fabricCmds(o.path, off.x, off.y));
+    } else if (o.type === 'line') {
+      const p = o.calcLinePoints ? o.calcLinePoints() : { x1: -w / 2, y1: -h / 2, x2: w / 2, y2: h / 2 };
+      lines = [
+        [
+          [p.x1, p.y1],
+          [p.x2, p.y2],
+        ],
+      ];
+    } else if (o._objects) {
+      // groups (curved text too): every child's outline, moved into the group's space
+      lines = [];
+      let waiting = false;
+      o._objects.forEach(k => {
+        const kl = wireShape(k);
+        if (kl === null) {
+          waiting = true;
+          return;
+        }
+        const m = k.calcOwnMatrix();
+        kl.forEach(pl => {
+          const q = pl.map(([x, y]) => [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]]);
+          q.closed = pl.closed;
+          lines.push(q);
+        });
+      });
+      if (waiting) return null;
+    } else lines = [];
+    o.__wire = { sig, lines };
+    return lines;
+  }
+  // where the corner lines start: sharp corners, plus the points where the outline runs parallel to the extrusion (silhouette edges)
+  function wireCorners(lines, dx, dy) {
+    const out = [],
+      len = Math.hypot(dx, dy) || 1,
+      ux = dx / len,
+      uy = dy / len;
+    lines.forEach(pl => {
+      const n = pl.length,
+        closed = pl.closed;
+      for (let i = 0; i < n; i++) {
+        const p = pl[i],
+          a = pl[(i - 1 + n) % n],
+          b = pl[(i + 1) % n];
+        if (!closed && (i === 0 || i === n - 1)) {
+          out.push(p);
+          continue;
+        }
+        const v1x = p[0] - a[0],
+          v1y = p[1] - a[1],
+          v2x = b[0] - p[0],
+          v2y = b[1] - p[1],
+          l1 = Math.hypot(v1x, v1y),
+          l2 = Math.hypot(v2x, v2y);
+        if (!l1 || !l2) continue;
+        const cos = (v1x * v2x + v1y * v2y) / (l1 * l2),
+          c1 = v1x * uy - v1y * ux,
+          c2 = v2x * uy - v2y * ux;
+        if (cos < 0.82 || c1 > 0 !== c2 > 0) out.push(p); // turns more than ~35 degrees, or the side facing the depth flips
+      }
+    });
+    return out.length > 600 ? out.filter((p, i) => i % Math.ceil(out.length / 600) === 0) : out;
+  }
+  function drawWireLines(o, ctx, dx, dy, e) {
+    const lines = wireShape(o);
+    if (!lines || !lines.length) return;
+    ctx.save();
+    o.transform(ctx);
+    o._setOpacity(ctx);
+    const full = (o.group && !o.group._transformDone) || (o.group && o.canvas && ctx === o.canvas.contextTop),
+      m = o.calcTransformMatrix(!full),
+      det = m[0] * m[3] - m[1] * m[2] || 1,
+      lx = (m[3] * dx - m[2] * dy) / det,
+      ly = (-m[1] * dx + m[0] * dy) / det;
+    ctx.strokeStyle = e.color;
+    ctx.lineWidth = e.width / Math.sqrt(Math.abs(det));
+    ctx.lineCap = 'round';
+    ctx.setLineDash(e.dash > 0 ? [e.dash / Math.sqrt(Math.abs(det)), e.dash / Math.sqrt(Math.abs(det))] : []);
+    ctx.beginPath();
+    wireCorners(lines, lx, ly).forEach(([x, y]) => {
+      ctx.moveTo(x, y);
+      ctx.lineTo(x + lx, y + ly);
+    });
+    ctx.stroke();
+    ctx.restore();
+  }
   function underlayExtra(o, ctx, mode) {
     const st = fxStack(o);
     if (!st) return;
@@ -16367,6 +17641,21 @@ document.addEventListener('DOMContentLoaded', () => {
         plain
       );
     const dir = ang => [Math.cos((ang * Math.PI) / 180), Math.sin((ang * Math.PI) / 180)];
+    // outline only: no fill, a line of `w` px (dashed when dash > 0)
+    const wire = (col, w, dash) => () =>
+      withProps(
+        o,
+        {
+          fill: 'rgba(0,0,0,0)',
+          stroke: col,
+          strokeWidth: Math.max(0.1, w || 1),
+          strokeUniform: true,
+          strokeLineJoin: 'round',
+          strokeDashArray: dash > 0 ? [dash, dash] : null,
+          paintFirst: 'stroke',
+        },
+        plain
+      );
     o.__fxPass = true;
     try {
       let e;
@@ -16382,6 +17671,20 @@ document.addEventListener('DOMContentLoaded', () => {
         const n = Math.min(60, Math.max(1, Math.ceil(e.depth))),
           [cx, cy] = dir(e.angle);
         for (let i = n; i >= 1; i--) atOffset(o, ctx, (cx * e.depth * i) / n, (cy * e.depth * i) / n, 1, solid(e.color));
+      }
+      if (softFx && (e = on('wireshadow')) && !img) {
+        const [cx, cy] = dir(e.angle);
+        atOffset(o, ctx, cx * e.depth, cy * e.depth, clamp(e.alpha, 0, 100) / 100, wire(e.color, e.width, e.dash));
+      }
+      if (solidFx && (e = on('wire3d')) && !img) {
+        const [cx, cy] = dir(e.angle),
+          dx = cx * e.depth,
+          dy = cy * e.depth,
+          n = Math.round(clamp(e.slices || 0, 0, 20));
+        atOffset(o, ctx, dx, dy, 1, wire(e.color, e.width, e.dash)); // back face
+        for (let i = n; i >= 1; i--) atOffset(o, ctx, (dx * i) / (n + 1), (dy * i) / (n + 1), 1, wire(e.color, e.width, e.dash));
+        drawWireLines(o, ctx, dx, dy, e); // corner lines from front to back
+        atOffset(o, ctx, 0, 0, 1, wire(e.color, e.width, 0)); // front edge
       }
       if (softFx && (e = on('echo'))) {
         const n = Math.min(30, Math.max(1, Math.round(e.copies))),
@@ -16463,6 +17766,7 @@ document.addEventListener('DOMContentLoaded', () => {
       e;
     if ((e = on('outline'))) m = Math.max(m, e.width);
     if ((e = on('extrude'))) m = Math.max(m, e.depth);
+    if ((e = on('wire3d'))) m = Math.max(m, e.depth + e.width);
     if ((e = on('ring2'))) m = Math.max(m, e.gap + e.width);
     return m;
   }
@@ -18507,6 +19811,7 @@ document.addEventListener('DOMContentLoaded', () => {
   };
   MS.exportEncode = encode;
   MS.buildSVG = buildSVG;
+  MS.textGlyphCommands = glyphCommands;
   MS.exportFormats = FORMATS;
   MS.initExport = function () {};
 })();
@@ -24850,7 +26155,9 @@ document.addEventListener('DOMContentLoaded', () => {
         o.shadow ||
         (o.__fx &&
           o.__fx.stack &&
-          ['shadow', 'glow', 'extrude', 'longshadow', 'echo', 'neon', 'split', 'ring2'].some(k => o.__fx.stack[k] && o.__fx.stack[k].on))
+          ['shadow', 'wireshadow', 'glow', 'extrude', 'wire3d', 'longshadow', 'echo', 'neon', 'split', 'ring2'].some(
+            k => o.__fx.stack[k] && o.__fx.stack[k].on
+          ))
       )
         list.shadow.push(t);
       if (o.type === 'image') {
@@ -24955,6 +26262,8 @@ document.addEventListener('DOMContentLoaded', () => {
                     shadow: null,
                     glow: null,
                     extrude: null,
+                    wire3d: null,
+                    wireshadow: null,
                     longshadow: null,
                     echo: null,
                     neon: null,
@@ -25212,7 +26521,7 @@ ACTIONS (each is an object with "do"):
 - {"do":"align","ref":"<layer ref>","mode":"left|right|hcenter|top|bottom|vcenter"}
 - {"do":"set_garment","color":"#rrggbb or clear"}
 - {"do":"set_background","color":"#rrggbb or clear"}
-- {"do":"effect","ref":"<layer ref>","type":"${((MS.fx && MS.fx.kinds) || []).join('|')}","on":true,"color":"#rrggbb"}   (design effects that stay on the element: shadow, glow, outline, 3D extrude, long shadow, echo trail, neon tube, RGB split, double outline, round corners, cutout = pass-through knock-out. Several can be on together; on:false removes one)
+- {"do":"effect","ref":"<layer ref>","type":"${((MS.fx && MS.fx.kinds) || []).join('|')}","on":true,"color":"#rrggbb"}   (design effects that stay on the element: shadow, wireshadow = wireframe drop shadow, glow, outline, 3D extrude, wire3d = wireframe 3D extrude, long shadow, echo trail, neon tube, RGB split, double outline, round corners, cutout = pass-through knock-out. Several can be on together; on:false removes one)
 - {"do":"look","ref":"<layer ref>","name":"${((MS.fx && MS.fx.looks) || []).join('|')}"}   (a one-click style that replaces the element's effects)
 - {"do":"set_mockup","garment":"tee|hoodie|tote|mug|poster|cap|sticker","view":"front|back","widthIn":10}
 ANIMATION (the editor has a timeline; use these when the user asks for movement / animation / GIF):
@@ -29912,6 +31221,8 @@ ${hist ? 'CONVERSATION SO FAR:\n' + hist + '\n\n' : ''}USER: ${userText}`;
       bullets: [
         'Select something, then use Shadow / Glow / Outline in the top bar — the controls pop up right there.',
         'The Effects section also has 3D extrude, Long shadow, Echo trail, Neon tube, RGB split, Double outline and Round corners. They can all be on together.',
+        'Wireframe 3D extrude: the 3D extrude drawn as lines only: the back outline, corner lines joining front to back (real letter corners on text), optional middle outlines and dashes. Pick it in Effects, or the Blueprint wireframe look.',
+        'Wireframe shadow: a drop shadow drawn as an outline instead of a solid shape, with its own line width, distance, angle and dashes.',
         'Looks: one click sets a whole style (Sticker, Neon sign, Retro 3D, Comic pop, Glitch…).',
         'Pass through knocks the element out of the layers beneath, like a stencil.',
         'Distress wears the print away (grunge, scratches, halftone…).',
@@ -30123,6 +31434,28 @@ ${hist ? 'CONVERSATION SO FAR:\n' + hist + '\n\n' : ''}USER: ${userText}`;
       steps: [],
     },
     {
+      id: 'stretch',
+      group: 'Organise',
+      title: 'Stretch tool',
+      sum: 'Pick part of your design and pull it wider, narrower, taller or shorter.',
+      bullets: [
+        'Click Stretch in the left toolbar. A card at the top of the canvas walks you through it.',
+        '1. Drag a box over the part you want to stretch. 2. Click OK (or press Enter). 3. Grab inside the box and drag.',
+        'The side of the box nearest where you grab follows the mouse. Left / right stretches wider or narrower; up / down taller or shorter. Hold Alt to stretch both ways at once.',
+        'Like a picture stretched in slices, everything level with the box moves with it, so nothing ends up overlapping. If you select elements before clicking OK, only those change.',
+        'Elements wholly inside the box are just scaled and stay editable. Shapes and text that cross a side of the box are rebuilt as sharp vector outlines (text becomes outlines; Ctrl+Z gets it back). Pictures are stretched in nine pieces.',
+        'Keep dragging to stretch again; New area picks a different part; Done or Esc finishes.',
+      ],
+      steps: [
+        {
+          sel: '#toolbox [data-tool="stretch"]',
+          title: 'Stretch',
+          text: 'Pick it, drag a box over the part to stretch, click OK, then drag inside the box.',
+          place: 'right',
+        },
+      ],
+    },
+    {
       id: 'pictures',
       group: 'Organise',
       title: 'Pictures, cut-outs and tracing',
@@ -30131,7 +31464,9 @@ ${hist ? 'CONVERSATION SO FAR:\n' + hist + '\n\n' : ''}USER: ${userText}`;
         'Drop pictures on the canvas, or File ▸ Import picture / SVG.',
         'Remove background (AI): select a picture and click it (left toolbar, or Picture ▸ Remove background (AI)). The AI finds the subject and removes everything else. It runs on this PC, nothing is uploaded. The first time it downloads its 90 MB model once.',
         'In the Remove background window: Edge = Sharp (products, logos), Natural (most photos) or Soft (hair and fur). 100% clean background makes every background pixel fully see-through. Remove leftover specks, Clean colour fringes and Keep only the main subject tidy the result.',
-        'Touch up: pick Keep or Remove and paint over anything the AI got wrong. Preview on white, black or pink to spot halos; hold the button to see the original.',
+        'Touch up: pick Keep or Remove and paint over anything the AI got wrong. Brush shape: Round, Square, or Lasso (draw round an area to keep or remove all of it at once). [ and ] change the brush size; Ctrl+Z undoes a stroke.',
+        'Zoom in for clean-up: mouse wheel (zooms where the pointer is), the + / − buttons, Fit and 100%. Hold Space or the middle mouse button and drag to move around. Zoomed views are drawn from the full-size picture, so edges stay sharp.',
+        'Preview on white, black or pink to spot halos; hold the button to see the original.',
         'Magic wand (Remove a colour) removes one colour; Eraser rubs out; Trace turns a picture into editable shapes.',
       ],
       steps: [
@@ -31652,6 +32987,8 @@ ${hist ? 'CONVERSATION SO FAR:\n' + hist + '\n\n' : ''}USER: ${userText}`;
           '-',
           ...[
             ['extrude', '3D extrude'],
+            ['wire3d', 'Wireframe 3D extrude'],
+            ['wireshadow', 'Wireframe shadow'],
             ['longshadow', 'Long shadow'],
             ['echo', 'Echo trail'],
             ['neon', 'Neon tube'],

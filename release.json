@@ -1,12 +1,12 @@
 {
-  "version": "4.30 beta",
+  "version": "4.31 beta",
   "date": "2026-11-27",
   "notes": [
-    "New: Remove background (AI). Select a picture and click Remove background (AI) in the left toolbar or the Picture panel. An AI finds the subject and removes everything else, on your own PC: nothing is uploaded.",
-    "100% clean background: every background pixel becomes fully see-through and the subject fully solid, with leftover specks removed and colour fringes from the old background cleaned off.",
-    "Edge choice (Sharp for products and logos, Natural for most photos, Soft for hair and fur), Keep and Remove touch-up brushes, and a preview on white, black or pink to spot halos.",
-    "Much more accurate cut-outs: the Crop tool's Smart edge and the Silhouette maker's Solid subject now use the same AI, so they follow the real outline of the subject.",
-    "The AI model (90 MB) downloads once, the first time you use it, and then works offline. It runs on your graphics card when the browser allows it, otherwise on every CPU core.",
-    "The picture panel's old button is now called Remove a colour (Magic wand)."
+    "New: Stretch tool (left toolbar). Drag a box over part of your design, click OK, then grab inside the box and drag to make that part wider, narrower, taller or shorter. Everything level with the box moves with it.",
+    "Stretch keeps things sharp: elements inside the box stay editable, shapes and text crossing its sides become clean vector outlines, and pictures stretch in nine pieces.",
+    "New effects: Wireframe 3D extrude (the 3D extrude as lines, with corner lines that follow real letter shapes, optional middle outlines and dashes) and Wireframe shadow (a drop shadow drawn as an outline). Also a Blueprint wireframe look.",
+    "Remove background (AI): zoom in for clean-up with the mouse wheel, + / −, Fit and 100%, and move around with Space or the middle mouse button. Zoomed views stay sharp.",
+    "Remove background (AI): choose the brush shape: Round, Square, or Lasso to keep or remove a whole area at once. [ and ] change the brush size and Ctrl+Z undoes a stroke.",
+    "The AI cut-out now picks the fastest way to run on each computer, and keeps working when the window is in the background."
   ]
 }

@@ -67,8 +67,16 @@ REMOVE BACKGROUND (AI)  select a picture > left toolbar (frame + person icon), o
   Edge: Sharp (products, logos) / Natural (most photos) / Soft (hair, fur). "100% clean background"
   makes every background pixel fully see-through. Touch up with the Keep and Remove brushes, check
   the edges on white / black / pink, then click Remove background. Ctrl+Z undoes it.
+  Brush shape: Round, Square or Lasso (draw round an area). Zoom in to clean up: mouse wheel, + / −,
+  Fit, 100%; hold Space or the middle mouse button and drag to move around. [ ] = brush size.
   It uses the graphics card when it can (Chrome / Edge), otherwise every CPU core: about 5-20 s a picture.
   "Remove a colour" (Magic wand, W) still removes one plain colour.
+
+STRETCH TOOL  left toolbar > Stretch. 1. Drag a box over the part to stretch. 2. Click OK (Enter).
+  3. Grab inside the box and drag: the nearest side follows the mouse (left/right = wider/narrower,
+  up/down = taller/shorter, Alt = both). Everything level with the box moves with it. Elements inside
+  the box stay editable; shapes and text crossing a side become sharp outlines; pictures stretch in
+  nine pieces. Select elements first to stretch only those. Done or Esc to finish.
 
 CROP TOOL (C) and SILHOUETTE MAKER
   Crop: draw round part of a picture, shape or text; the cut-out and the rest stay as separate
@@ -103,6 +111,9 @@ NODE TOOL (A)  click a shape or path, drag points and curve handles; click a lin
   double-click a point for corner <-> smooth; Delete removes a point.
 TRACE TO VECTOR  select a picture > Picture panel > "Trace to vector..." (Object menu too).
 GIF export added (256 colours, dithering, transparency).
+
+WIREFRAME EFFECTS (Design tab > Effects): Wireframe 3D extrude draws the 3D extrude as lines (back outline,
+corner lines, optional middle outlines, dashes); Wireframe shadow is a drop shadow drawn as an outline.
 
 DROP SHADOW (Design tab > Effects) works on any element: colour, opacity, blur, Depth and Angle. With several things selected, Unify casts ONE shadow around the whole group (untick it for a shadow on each item).
 
