@@ -25,6 +25,17 @@ TOOLS (left)  V Move  H Hand  Z Zoom  R Rect / O Ellipse / L Line / more shapes 
   draw - clicking an existing item never selects it. Press V to go back to Move.
   (Settings > Canvas > Behaviour lets you turn that off.)
 
+SELECTING  Drag a box on empty canvas: only things FULLY inside the box are picked. Hold Ctrl and drag
+  to draw the box even when you start on top of a big shape or picture (for grouping the small items on it).
+
+COLOUR GRADE & FILTERS  select a picture > Picture panel > "Colour grade & filters..." (Ctrl+K > Colour grade).
+  Looks (48 one-click filters shown on your own picture, plus your saved looks), Light (Auto tone, exposure,
+  contrast, highlights, shadows, whites, blacks, midtones), Colour (auto white balance, temp, tint, vibrance,
+  saturation, hue, clarity, dehaze, sharpen), Wheels (shadows / midtones / highlights tint + brightness),
+  HSL (8 colour ranges), Curves (RGB / R / G / B), Effects (vignette, grain, fade, B&W, fringe, posterize,
+  duotone), LUT (import a 3D .cube). Hold the compare button to see before; Strength fades the grade;
+  Copy / Paste a grade onto other pictures. Select several pictures to grade them together.
+
 HANDLES / ZOOM
   Grab points sit right on the object's edge and stay on screen even if you enlarge an
   object far beyond the view. Zoom slider is always bottom-right of the canvas

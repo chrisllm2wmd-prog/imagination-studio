@@ -1,12 +1,14 @@
 {
-  "version": "4.31 beta",
-  "date": "2026-11-27",
+  "version": "4.32 beta",
+  "date": "2026-11-28",
   "notes": [
-    "New: Stretch tool (left toolbar). Drag a box over part of your design, click OK, then grab inside the box and drag to make that part wider, narrower, taller or shorter. Everything level with the box moves with it.",
-    "Stretch keeps things sharp: elements inside the box stay editable, shapes and text crossing its sides become clean vector outlines, and pictures stretch in nine pieces.",
-    "New effects: Wireframe 3D extrude (the 3D extrude as lines, with corner lines that follow real letter shapes, optional middle outlines and dashes) and Wireframe shadow (a drop shadow drawn as an outline). Also a Blueprint wireframe look.",
-    "Remove background (AI): zoom in for clean-up with the mouse wheel, + / −, Fit and 100%, and move around with Space or the middle mouse button. Zoomed views stay sharp.",
-    "Remove background (AI): choose the brush shape: Round, Square, or Lasso to keep or remove a whole area at once. [ and ] change the brush size and Ctrl+Z undoes a stroke.",
-    "The AI cut-out now picks the fastest way to run on each computer, and keeps working when the window is in the background."
+    "New: Colour grade & filters for pictures (Picture panel). Pro grading with a live histogram, all updating on the canvas as you drag.",
+    "48 one-click Looks in six sets (Cinematic, Film, Black & white, Vintage, Creative, Fix), previewed on your own picture. Save your own looks too.",
+    "Light and Colour: Auto tone, Auto white balance, exposure, contrast, highlights, shadows, whites, blacks, midtones, temperature, tint, vibrance, saturation, hue, clarity, dehaze and sharpen.",
+    "Colour wheels for shadows, midtones and highlights, an 8-colour HSL mixer, and RGB / Red / Green / Blue curves.",
+    "Effects: vignette, film grain, fade, black & white, colour fringe, posterize and duotone. Import your own 3D .cube LUTs.",
+    "Hold Compare to see the picture before the grade, use Strength to fade it, and Copy / Paste a grade onto other pictures.",
+    "Selecting: the drag box now picks only things fully inside it. Hold Ctrl and drag to draw a box on top of a big shape, so you can group the small items sitting on it.",
+    "Fix: picture adjustments no longer cut off the edges of very large photos."
   ]
 }
