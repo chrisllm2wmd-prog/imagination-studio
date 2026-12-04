@@ -474,7 +474,7 @@ window.FONT_CATEGORY_ORDER=["Stencil & Military", "Distressed & Grunge", "Graffi
 /* js/version.js */
 /* Imagination Studio version. ALWAYS count up when something ships, and keep this the only place the number lives.
    3.x = the animation / GIF studio releases. */
-window.IMAGINATION_VERSION = '4.32 beta';
+window.IMAGINATION_VERSION = '4.33 beta';
 // always visible, bottom right of the editor
 document.addEventListener('DOMContentLoaded', () => {
   const sb = document.getElementById('statusbar');
@@ -4651,7 +4651,10 @@ document.addEventListener('DOMContentLoaded', () => {
 
   /* ============================== PROJECT LOAD / SAVE ============================== */
   MS.loadProject = function (payload, cb) {
-    if (MS.pages && !MS.pages.internal()) MS.pages.end(); // a design opened from outside the master project's own pages
+    if (MS.pages && !MS.pages.internal()) {
+      MS.pages.end(); // a design opened from outside the master project's own pages
+      MS.forgetSaveTarget && MS.forgetSaveTarget(); // Save no longer points at the last Save-as file
+    }
     const m = payload.meta || {};
     const d = S.doc;
     d.name = m.name || 'Untitled design';
@@ -4709,59 +4712,79 @@ document.addEventListener('DOMContentLoaded', () => {
     };
     r.readAsText(file);
   };
-  // Save as: pick the name, and (where the browser allows) the exact folder
-  MS.saveProjectAs = function () {
-    if (MS.pages && MS.pages.multi()) return MS.pages.saveAll(); // with more than one page (or in a master project) every page is saved together
-    const body = document.createElement('div'),
-      safe = n => (n || 'design').replace(/[/:*?"<>|]+/g, '_').trim() || 'design';
-    body.innerHTML =
-      '<div class="r"><label>Name</label><input type="text" class="grow" id="saName" spellcheck="false"><span class="hint">.json</span></div><div class="hint">“Save” keeps it in your MERCH folder and never overwrites an older file (the next gets -2, -3…). “Choose folder…” lets you pick exactly where it goes.</div>';
-    const inp = $('#saName', body);
-    inp.value = S.doc.name || 'Untitled design';
-    const finish = (name, msg) => {
+  /* Save as: ALWAYS asks for a file name and a place (the Windows / Mac "Save as" box in Chrome and Edge).
+     After that, plain Save (Ctrl+S) writes to that same file until another design is opened or started.
+     Browsers without that box (Firefox, Safari) get a name box and a normal download. */
+  let saveTarget = null; // { handle, name } of the file chosen with Save as, for this design only
+  MS.onNewDoc && MS.onNewDoc(() => (saveTarget = null));
+  MS.forgetSaveTarget = () => (saveTarget = null);
+  const safeName = n => (n || 'design').replace(/[\\/:*?"<>|]+/g, '_').trim() || 'design';
+  // the whole design as one file: every page together when there are several (or in a master project)
+  function currentFile() {
+    if (MS.pages && MS.pages.multi()) {
+      const b = MS.pages.bundle();
+      return { blob: b.blob, name: b.name, multi: true };
+    }
+    return { blob: new Blob([JSON.stringify(MS.projectPayload())], { type: 'application/json' }), name: safeName(S.doc.name) + '.json' };
+  }
+  function savedAs(fileName, msg) {
+    const name = fileName.replace(/(\.master)?\.json$/i, '');
+    if (!(MS.pages && MS.pages.multi())) {
       S.doc.name = name;
       $('#docName').value = name;
       MS.updateDocUi && MS.updateDocUi();
-      S.dirty = false;
-      toast('Project ' + msg, 6000);
-    };
-    const buttons = [{ spacer: true }, { label: 'Cancel' }];
-    if (window.showSaveFilePicker)
-      buttons.push({
-        label: 'Choose folder…',
-        icon: 'folder',
-        action: async () => {
-          const name = safe(inp.value);
-          let h;
-          try {
-            h = await window.showSaveFilePicker({
-              id: 'merch-projects',
-              suggestedName: name + '.json',
-              types: [{ description: 'Imagination project', accept: { 'application/json': ['.json'] } }],
-            });
-          } catch (e) {
-            return;
-          }
-          try {
-            const w = await h.createWritable();
-            await w.write(new Blob([JSON.stringify(MS.projectPayload())], { type: 'application/json' }));
-            await w.close();
-            finish(h.name.replace(/\.json$/i, ''), 'saved as ' + h.name);
-          } catch (e) {
-            toast('Could not save there: ' + e.message, 5000, 'err');
-          }
+    }
+    S.dirty = false;
+    toast(msg, 6000);
+  }
+  async function writeHandle(h, blob) {
+    const w = await h.createWritable();
+    await w.write(blob);
+    await w.close();
+  }
+  MS.saveProjectAs = async function () {
+    const f = currentFile();
+    if (window.showSaveFilePicker) {
+      let h;
+      try {
+        h = await window.showSaveFilePicker({
+          id: 'merch-projects',
+          suggestedName: (saveTarget && saveTarget.name) || f.name,
+          types: [{ description: 'Imagination project', accept: { 'application/json': ['.json'] } }],
+        });
+      } catch (e) {
+        if (e && e.name !== 'AbortError') toast('Could not open the Save as box: ' + e.message, 5000, 'err');
+        return; // cancelled
+      }
+      try {
+        await writeHandle(h, f.blob);
+        saveTarget = { handle: h, name: h.name };
+        savedAs(h.name, 'Saved as ' + h.name + '. Save (Ctrl+S) now updates this file.');
+      } catch (e) {
+        toast('Could not save there: ' + e.message, 5000, 'err');
+      }
+      return;
+    }
+    // no Save-as box in this browser: ask for the name, then download it
+    const body = document.createElement('div');
+    body.innerHTML =
+      '<div class="r"><label>Name</label><input type="text" class="grow" id="saName" spellcheck="false"><span class="hint">.json</span></div><div class="hint">This browser can’t show a “Save as” box, so the file goes to your downloads (or asks where, if your browser is set to ask). Chrome or Edge let you pick the folder every time.</div>';
+    const inp = $('#saName', body);
+    inp.value = f.name.replace(/(\.master)?\.json$/i, '');
+    const buttons = [
+      { spacer: true },
+      { label: 'Cancel' },
+      {
+        label: 'Save',
+        primary: true,
+        icon: 'save',
+        action: () => {
+          const name = safeName(inp.value) + (f.multi ? '.master.json' : '.json');
+          MS.download(f.blob, name);
+          savedAs(name, 'Project downloaded as ' + name + '.');
         },
-      });
-    buttons.push({
-      label: 'Save',
-      primary: true,
-      icon: 'save',
-      action: async () => {
-        const name = safe(inp.value);
-        const msg = await MS.saveFile(new Blob([JSON.stringify(MS.projectPayload())], { type: 'application/json' }), name + '.json');
-        finish(name, msg);
       },
-    });
+    ];
     MS.modal({ title: 'Save project as', body, med: true, buttons });
     setTimeout(() => {
       inp.focus();
@@ -4775,7 +4798,23 @@ document.addEventListener('DOMContentLoaded', () => {
       }
     });
   };
-  MS.saveProject = function () {
+  MS.saveProject = async function () {
+    // after Save as, Save keeps writing to the file you chose
+    if (saveTarget) {
+      try {
+        let p = await saveTarget.handle.queryPermission({ mode: 'readwrite' });
+        if (p !== 'granted') p = await saveTarget.handle.requestPermission({ mode: 'readwrite' });
+        if (p === 'granted') {
+          await writeHandle(saveTarget.handle, currentFile().blob);
+          S.dirty = false;
+          toast('Saved ' + saveTarget.name + '.', 4000);
+          return;
+        }
+      } catch (e) {
+        toast('Could not update ' + saveTarget.name + ' (' + e.message + ') — saving a new copy instead.', 5000, 'err');
+      }
+      saveTarget = null;
+    }
     if (MS.pages && MS.pages.multi()) return MS.pages.saveAll();
     const name = (S.doc.name || 'design').replace(/[\\/:*?"<>|]+/g, '_');
     const blob = new Blob([JSON.stringify(MS.projectPayload())], { type: 'application/json' });
@@ -4854,7 +4893,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (h) {
       try {
         const d = sub ? await h.getDirectoryHandle(sub, { create: true }) : h;
-        const dot = filename.lastIndexOf('.'),
+        const dot = /\.msgroup\.json$/i.test(filename) ? filename.length - 13 : filename.lastIndexOf('.'),
           base = dot > 0 ? filename.slice(0, dot) : filename,
           ext = dot > 0 ? filename.slice(dot) : '';
         let name = filename,
@@ -4911,7 +4950,7 @@ document.addEventListener('DOMContentLoaded', () => {
           h = await window.showDirectoryPicker({ id: 'merch-logos', mode: 'readwrite' });
           await storeDirHandle(h);
         }
-        const dot = filename.lastIndexOf('.'),
+        const dot = /\.msgroup\.json$/i.test(filename) ? filename.length - 13 : filename.lastIndexOf('.'),
           base = dot > 0 ? filename.slice(0, dot) : filename,
           ext = dot > 0 ? filename.slice(dot) : '';
         const dh = sub ? await h.getDirectoryHandle(sub, { create: true }) : h;
@@ -16192,6 +16231,355 @@ void main(){
 })();
 
 ;
+/* js/metal.js */
+/* Imagination Studio - metallic colours (js/metal.js).
+   Real-looking metal fills made from many-stop gradients: bright highlights, a dark "horizon" band and soft reflections,
+   the way gold leaf, chrome or anodised aluminium catch the light. Presets (gold, rose gold, silver, chrome, platinum,
+   bronze, copper, brass, gunmetal, black chrome ... and anodised colours) plus "Any colour" which turns any colour into metal.
+   Styles: Polished (mirror / chrome), Brushed (several soft bands), Satin (one soft sheen). Shine sets the contrast.
+   Goes on the fill, the outline or both; across the whole selection as one shine, or one shine per item.
+   Plain linear gradients, so it saves, undoes, copies and exports (PNG / SVG / PDF) like any other fade. */
+(function () {
+  'use strict';
+  const MS = window.MS,
+    $ = MS.$,
+    $$ = MS.$$,
+    toast = MS.toast;
+  const cv = () => MS.canvas;
+  const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+
+  /* ---------------- colour maths ---------------- */
+  function hexToHsl(hex) {
+    let h = String(hex || '#888888').replace('#', '');
+    if (h.length === 3) h = h.replace(/./g, c => c + c);
+    const r = parseInt(h.slice(0, 2), 16) / 255,
+      g = parseInt(h.slice(2, 4), 16) / 255,
+      b = parseInt(h.slice(4, 6), 16) / 255;
+    const mx = Math.max(r, g, b),
+      mn = Math.min(r, g, b),
+      l = (mx + mn) / 2;
+    let hh = 0,
+      s = 0;
+    if (mx !== mn) {
+      const d = mx - mn;
+      s = l > 0.5 ? d / (2 - mx - mn) : d / (mx + mn);
+      hh = mx === r ? (g - b) / d + (g < b ? 6 : 0) : mx === g ? (b - r) / d + 2 : (r - g) / d + 4;
+      hh *= 60;
+    }
+    return { h: hh, s, l };
+  }
+  function hslToHex(h, s, l) {
+    h = ((h % 360) + 360) % 360;
+    s = clamp(s, 0, 1);
+    l = clamp(l, 0, 1);
+    const k = n => (n + h / 30) % 12,
+      a = s * Math.min(l, 1 - l),
+      f = n => l - a * Math.max(-1, Math.min(k(n) - 3, Math.min(9 - k(n), 1)));
+    return (
+      '#' +
+      [f(0), f(8), f(4)]
+        .map(v =>
+          Math.round(v * 255)
+            .toString(16)
+            .padStart(2, '0')
+        )
+        .join('')
+    );
+  }
+  // move hue a towards hue b by t (the short way round)
+  const hueTo = (a, b, t) => a + (((((b - a) % 360) + 540) % 360) - 180) * t;
+
+  /* ---------------- the metals ---------------- */
+  // base colour, plus where highlights / shadows drift (warm metals go paler-yellow in the light, browner in the shade)
+  const METALS = [
+    { id: 'gold', name: 'Gold', base: '#d4a72c', hi: 52, sh: 32 },
+    { id: 'yellowgold', name: 'Yellow gold', base: '#e8b923', hi: 55, sh: 38 },
+    { id: 'rosegold', name: 'Rose gold', base: '#c98a7d', hi: 25, sh: 355 },
+    { id: 'whitegold', name: 'White gold', base: '#d9d3c1', hi: 48, sh: 40 },
+    { id: 'silver', name: 'Silver', base: '#b8bcc2' },
+    { id: 'chrome', name: 'Chrome', base: '#aab4bf', hi: 205, sh: 215, style: 'polished' },
+    { id: 'platinum', name: 'Platinum', base: '#d5d6d2' },
+    { id: 'steel', name: 'Steel', base: '#8a949c', hi: 205, sh: 210 },
+    { id: 'titanium', name: 'Titanium', base: '#8c8a84' },
+    { id: 'gunmetal', name: 'Gunmetal', base: '#4c565c', hi: 200, sh: 210 },
+    { id: 'blackchrome', name: 'Black chrome', base: '#2e3238', hi: 210, sh: 220 },
+    { id: 'bronze', name: 'Bronze', base: '#b07a3a', hi: 42, sh: 25 },
+    { id: 'copper', name: 'Copper', base: '#c06a3d', hi: 28, sh: 12 },
+    { id: 'brass', name: 'Brass', base: '#c2a744', hi: 55, sh: 45 },
+    { id: 'red', name: 'Red metal', base: '#c0181f' },
+    { id: 'candy', name: 'Candy apple', base: '#9e0b1e', hi: 350, sh: 345 },
+    { id: 'orange', name: 'Orange metal', base: '#e0701a' },
+    { id: 'lime', name: 'Lime metal', base: '#7bbf2a' },
+    { id: 'green', name: 'Green metal', base: '#1f8f4a' },
+    { id: 'emerald', name: 'Emerald', base: '#0d8a6a' },
+    { id: 'teal', name: 'Teal metal', base: '#118a96' },
+    { id: 'ice', name: 'Ice blue', base: '#7fc4ec' },
+    { id: 'blue', name: 'Blue metal', base: '#1f5fd1' },
+    { id: 'navy', name: 'Navy metal', base: '#1c2f70' },
+    { id: 'purple', name: 'Purple metal', base: '#6a35c2' },
+    { id: 'violet', name: 'Violet', base: '#9a4fd0' },
+    { id: 'pink', name: 'Pink metal', base: '#e0529c' },
+    { id: 'magenta', name: 'Magenta metal', base: '#c01880' },
+  ];
+  // [offset, lightness change, saturation x] - positive = towards the light, negative = into the shade
+  const STYLES = {
+    polished: [
+      [0, 0.34, 0.55],
+      [0.2, 0.1, 1],
+      [0.4, 0.42, 0.5],
+      [0.47, 0.48, 0.35],
+      [0.5, -0.36, 1.15],
+      [0.56, -0.2, 1.1],
+      [0.74, 0.16, 0.9],
+      [0.9, 0.32, 0.6],
+      [1, 0.06, 1],
+    ],
+    brushed: [
+      [0, 0.04, 1],
+      [0.14, 0.26, 0.8],
+      [0.3, -0.08, 1.05],
+      [0.47, 0.32, 0.7],
+      [0.62, -0.12, 1.05],
+      [0.8, 0.22, 0.8],
+      [1, -0.04, 1],
+    ],
+    satin: [
+      [0, -0.14, 1.05],
+      [0.34, 0.18, 0.85],
+      [0.55, 0.28, 0.75],
+      [0.8, -0.02, 1],
+      [1, -0.18, 1.05],
+    ],
+  };
+  const STYLE_NAMES = { polished: 'Polished', brushed: 'Brushed', satin: 'Satin' };
+
+  // gradient stops for a metal (preset id, or {base}) in a style; shine 0..2 scales the contrast
+  function stopsFor(m, style, shine) {
+    if (typeof m === 'string') m = METALS.find(x => x.id === m) || { base: m };
+    const b = hexToHsl(m.base),
+      k = shine === undefined ? 1 : shine,
+      grey = b.s < 0.08;
+    return (STYLES[style] || STYLES.polished).map(([off, dl, sm]) => {
+      const d = dl * k,
+        // keep light metals from all turning white and dark ones from all turning black
+        l = clamp(d > 0 ? b.l + d * Math.max(0.35, (1 - b.l) / 0.55) : b.l + d * Math.max(0.35, b.l / 0.5), 0.03, 0.97);
+      let h = b.h;
+      const t = clamp(Math.abs(dl) / 0.48, 0, 1) * 0.6;
+      if (d > 0 && m.hi !== undefined) h = hueTo(h, m.hi, t);
+      if (d < 0 && m.sh !== undefined) h = hueTo(h, m.sh, t);
+      const s = grey ? b.s + (m.hi !== undefined ? 0.06 : 0) : clamp(b.s * sm, 0, 1);
+      return { offset: off, color: hslToHex(h, s, l) };
+    });
+  }
+  const cssOf = (stops, ang) =>
+    'linear-gradient(' +
+    (ang === undefined ? 180 : ang) +
+    'deg,' +
+    stops.map(s => s.color + ' ' + (s.offset * 100).toFixed(1) + '%').join(',') +
+    ')';
+
+  /* ---------------- applying ---------------- */
+  // the items a metal goes on: every shape / text / path in the selection (inside groups too); pictures are skipped
+  function targets() {
+    const leaves = [],
+      curved = [];
+    const walk = o => {
+      if (!o || o.__isBackground) return;
+      if (o._isCurvedText) return curved.push(o);
+      if ((o.type === 'group' || o.type === 'activeSelection') && o.getObjects) return o.getObjects().forEach(walk);
+      if (o.type === 'image') return;
+      leaves.push(o);
+    };
+    cv().getActiveObjects().forEach(walk);
+    return { leaves, curved };
+  }
+  // page-space box (selection-safe: calcTransformMatrix is always page space)
+  function pageBox(objs) {
+    let x0 = Infinity,
+      y0 = Infinity,
+      x1 = -Infinity,
+      y1 = -Infinity;
+    objs.forEach(o => {
+      const m = o.calcTransformMatrix(),
+        d = o._getNonTransformedDimensions();
+      [
+        [-1, -1],
+        [1, -1],
+        [1, 1],
+        [-1, 1],
+      ].forEach(([sx, sy]) => {
+        const p = fabric.util.transformPoint(new fabric.Point((sx * d.x) / 2, (sy * d.y) / 2), m);
+        x0 = Math.min(x0, p.x);
+        y0 = Math.min(y0, p.y);
+        x1 = Math.max(x1, p.x);
+        y1 = Math.max(y1, p.y);
+      });
+    });
+    return { x0, y0, x1, y1 };
+  }
+  // a gradient for object o that runs from page point A to page point B
+  function gradFor(o, A, B, stops) {
+    const inv = fabric.util.invertTransform(o.calcTransformMatrix()),
+      a = fabric.util.transformPoint(A, inv),
+      b = fabric.util.transformPoint(B, inv),
+      w = o.width || 0,
+      h = o.height || 0;
+    return new fabric.Gradient({
+      type: 'linear',
+      coords: { x1: a.x + w / 2, y1: a.y + h / 2, x2: b.x + w / 2, y2: b.y + h / 2 },
+      colorStops: stops.map(s => ({ offset: s.offset, color: s.color })),
+    });
+  }
+  // the light falls along the angle (90 = straight down, the classic metal look)
+  function endsOf(box, angle) {
+    const rad = (angle * Math.PI) / 180,
+      cx = (box.x0 + box.x1) / 2,
+      cy = (box.y0 + box.y1) / 2,
+      hw = (box.x1 - box.x0) / 2,
+      hh = (box.y1 - box.y0) / 2,
+      // reach the far corners so the whole band pattern fits the item at any angle
+      r = Math.abs(Math.cos(rad)) * hw + Math.abs(Math.sin(rad)) * hh;
+    return [
+      new fabric.Point(cx - Math.cos(rad) * r, cy - Math.sin(rad) * r),
+      new fabric.Point(cx + Math.cos(rad) * r, cy + Math.sin(rad) * r),
+    ];
+  }
+
+  function apply(metal, opt) {
+    opt = Object.assign({ style: 'polished', on: 'fill', angle: 90, span: true, shine: 1 }, opt || {});
+    const m = typeof metal === 'string' ? METALS.find(x => x.id === metal) || { id: 'custom', name: 'Metal', base: metal } : metal;
+    const stops = stopsFor(m, opt.style, opt.shine);
+    const { leaves, curved } = targets();
+    if (!leaves.length && !curved.length) {
+      toast('Select one or more shapes or text first, then pick a metal.', 4000);
+      return 0;
+    }
+    const meta = { kind: 'metal', metal: m.id || 'custom', base: m.base, style: opt.style, angle: opt.angle, shine: opt.shine, on: opt.on };
+    const whole = opt.span && leaves.length + curved.length > 1 ? endsOf(pageBox(leaves.concat(curved)), opt.angle) : null;
+    leaves.forEach(o => {
+      const [A, B] = whole || endsOf(pageBox([o]), opt.angle);
+      const g = () => gradFor(o, A, B, stops);
+      const hollow = !o.fill && o.stroke && o.strokeWidth > 0;
+      const wantFill = (opt.on === 'fill' || opt.on === 'both') && o.type !== 'line' && !hollow,
+        wantLine = opt.on === 'stroke' || opt.on === 'both' || o.type === 'line' || (hollow && opt.on === 'fill');
+      if (wantFill) {
+        o.set('fill', g());
+        o.__fillMeta = meta;
+      }
+      if (wantLine) {
+        if (!o.strokeWidth || !o.stroke) {
+          const d = o._getNonTransformedDimensions();
+          o.set('strokeWidth', Math.max(2, Math.round(Math.min(d.x, d.y) * 0.04)));
+        }
+        o.set('stroke', g());
+      }
+      o.dirty = true;
+    });
+    curved.forEach(gp => {
+      const [A, B] = whole || endsOf(pageBox([gp]), opt.angle);
+      MS.text.fadeGroup(gp, stops, opt.angle, A, B);
+      gp.__fillMeta = meta;
+    });
+    MS.dirtyObj && MS.dirtyObj(cv().getActiveObject());
+    cv().requestRenderAll();
+    MS.commit('Metallic: ' + (m.name || 'metal'));
+    MS.emit('selection');
+    const n = leaves.length + curved.length;
+    toast((m.name || 'Metal') + ' (' + STYLE_NAMES[opt.style] + ') on ' + n + ' item' + (n > 1 ? 's' : '') + '.', 3000);
+    MS.store.set('metalLast', m.id && m.id !== 'custom' ? m.id : m.base);
+    return n;
+  }
+
+  /* ---------------- the panel (Design > Metallic) ---------------- */
+  const st = { style: 'polished', on: 'fill', angle: 90, shine: 100, span: true };
+  function readStore() {
+    Object.assign(st, MS.store.get('metalOpts', {}) || {});
+  }
+  const save = () => MS.store.set('metalOpts', st);
+  const opts = () => ({ style: st.style, on: st.on, angle: +st.angle, shine: st.shine / 100, span: st.span });
+
+  function paintSwatches() {
+    const grid = $('#metalGrid');
+    if (!grid) return;
+    grid.innerHTML = '';
+    METALS.forEach(m => {
+      const b = document.createElement('button');
+      b.className = 'metal-sw';
+      b.dataset.id = m.id;
+      b.dataset.tip = m.name;
+      b.setAttribute('aria-label', m.name);
+      b.style.background = cssOf(stopsFor(m, st.style, st.shine / 100), 180 - (90 - st.angle));
+      b.addEventListener('click', () => apply(m, opts()));
+      grid.appendChild(b);
+    });
+    const tint = $('#metalTint');
+    if (tint) $('#metalTintPrev').style.background = cssOf(stopsFor({ base: tint.value }, st.style, st.shine / 100), 180 - (90 - st.angle));
+  }
+  function segWire(id, key) {
+    const seg = $(id);
+    if (!seg) return;
+    $$('button', seg).forEach(b => {
+      b.classList.toggle('active', b.dataset.v === st[key]);
+      b.addEventListener('click', () => {
+        st[key] = b.dataset.v;
+        $$('button', seg).forEach(x => x.classList.toggle('active', x === b));
+        save();
+        paintSwatches();
+      });
+    });
+  }
+  MS.initMetal = function () {
+    readStore();
+    if (!$('#propMetal')) return;
+    segWire('#metalStyle', 'style');
+    segWire('#metalOn', 'on');
+    const ang = $('#metalAngle'),
+      shine = $('#metalShine'),
+      span = $('#metalSpan'),
+      tint = $('#metalTint');
+    ang.value = st.angle;
+    shine.value = st.shine;
+    span.checked = st.span;
+    tint.value = MS.store.get('metalTint', '#3a7bd5');
+    MS.fillRange && (MS.fillRange(ang), MS.fillRange(shine));
+    ang.addEventListener('input', () => {
+      st.angle = +ang.value;
+      paintSwatches();
+    });
+    ang.addEventListener('change', save);
+    shine.addEventListener('input', () => {
+      st.shine = +shine.value;
+      paintSwatches();
+    });
+    shine.addEventListener('change', save);
+    span.addEventListener('change', () => {
+      st.span = span.checked;
+      save();
+    });
+    const tintPaint = () => {
+      MS.store.set('metalTint', tint.value);
+      paintSwatches();
+    };
+    tint.addEventListener('input', tintPaint);
+    tint.addEventListener('change', tintPaint);
+    $('#metalTintGo').addEventListener('click', () => apply({ id: 'custom', name: 'Custom metal', base: tint.value }, opts()));
+    $('#metalTintPrev').addEventListener('click', () => apply({ id: 'custom', name: 'Custom metal', base: tint.value }, opts()));
+    paintSwatches();
+    MS.addCommand &&
+      METALS.slice(0, 14).forEach(m =>
+        MS.addCommand({
+          title: 'Metallic: ' + m.name,
+          cat: 'Colour',
+          kw: 'metal metallic shiny ' + m.name.toLowerCase(),
+          run: () => apply(m, opts()),
+        })
+      );
+  };
+
+  MS.metal = { list: METALS, styles: Object.keys(STYLES), stops: stopsFor, apply, css: cssOf };
+})();
+
+;
 /* js/shapewarp.js */
 /* Merch Studio - warp for shapes: bend, wave, bulge, taper, twist and skew a rectangle / ellipse / triangle / polygon / star.
    The shape is re-built as a smooth polygon from its original outline every time, so sliders never stack and Reset restores the original shape. */
@@ -25163,7 +25551,8 @@ void main(){
   let busy = false,
     altDown = false,
     seq = 0,
-    renderT = null;
+    renderT = null,
+    solo = null; // one element of a locked group picked with a double-click: edited on its own until something else is selected
   const thumbs = {};
 
   function allLinks() {
@@ -25190,12 +25579,13 @@ void main(){
   function onSelection() {
     if (busy || !cv()) return;
     const act = cv().getActiveObjects();
+    if (solo && !(act.length === 1 && act[0] === solo)) solo = null;
     if (!act.length) {
       scheduleRender();
       return;
     }
     // 1. locked links pull in all of their members
-    if (!altDown) {
+    if (!altDown && !solo) {
       const set = new Set(act);
       let changed = false;
       act.forEach(o => {
@@ -25235,6 +25625,34 @@ void main(){
     renderT = setTimeout(render, 120);
   }
 
+  /* Page-space box around objects. getBoundingRect() gives coordinates RELATIVE to the selection while the objects are
+     selected together, which made saved groups come back in the wrong place; calcTransformMatrix() is always page space. */
+  function absBounds(objs) {
+    let x0 = Infinity,
+      y0 = Infinity,
+      x1 = -Infinity,
+      y1 = -Infinity;
+    objs.forEach(o => {
+      const m = o.calcTransformMatrix(),
+        d = o._getNonTransformedDimensions(),
+        hw = d.x / 2,
+        hh = d.y / 2;
+      [
+        [-hw, -hh],
+        [hw, -hh],
+        [hw, hh],
+        [-hw, hh],
+      ].forEach(([x, y]) => {
+        const p = fabric.util.transformPoint(new fabric.Point(x, y), m);
+        x0 = Math.min(x0, p.x);
+        y0 = Math.min(y0, p.y);
+        x1 = Math.max(x1, p.x);
+        y1 = Math.max(y1, p.y);
+      });
+    });
+    if (!isFinite(x0)) return { x: 0, y: 0, w: 1, h: 1 };
+    return { x: x0, y: y0, w: Math.max(1, x1 - x0), h: Math.max(1, y1 - y0) };
+  }
   async function thumbOfGroup(objs) {
     const c = cv(),
       all = c.getObjects(),
@@ -25242,13 +25660,11 @@ void main(){
       keepV = c.viewportTransform.slice(),
       keepBg = c.backgroundColor,
       sk = c.skipOffscreen;
-    const rects = objs.map(o => o.getBoundingRect(true, true));
-    const x0 = Math.min(...rects.map(r => r.left)),
-      y0 = Math.min(...rects.map(r => r.top)),
-      x1 = Math.max(...rects.map(r => r.left + r.width)),
-      y1 = Math.max(...rects.map(r => r.top + r.height));
-    const w = Math.max(1, x1 - x0),
-      h = Math.max(1, y1 - y0),
+    const bb = absBounds(objs),
+      x0 = bb.x,
+      y0 = bb.y,
+      w = bb.w,
+      h = bb.h,
       set = new Set(objs);
     S.exporting = true;
     try {
@@ -25459,20 +25875,38 @@ void main(){
   async function saveObjects(ms, name) {
     const c = cv(),
       info = { name: name || 'Asset' };
+    // keep page order (bottom to top) so the group stacks the same way when it comes back
+    const order = c.getObjects();
+    ms = ms.slice().sort((a, b) => order.indexOf(a) - order.indexOf(b));
     const keep = c.getActiveObjects();
     c.discardActiveObject();
-    const objs = ms.map(o => o.toObject(MS.SERIALIZE_PROPS));
-    keep.length && MS.ops.select(keep);
-    const rects = ms.map(o => o.getBoundingRect(true, true));
-    const x0 = Math.min(...rects.map(r => r.left)),
-      y0 = Math.min(...rects.map(r => r.top));
-    const w = Math.max(...rects.map(r => r.left + r.width)) - x0,
-      h = Math.max(...rects.map(r => r.top + r.height)) - y0;
-    const thumb = await thumbOfGroup(ms);
+    let objs, bb, thumb;
+    try {
+      objs = ms.map(o => o.toObject(MS.SERIALIZE_PROPS)); // page-space positions (nothing is selected now)
+      bb = absBounds(ms);
+      thumb = await thumbOfGroup(ms);
+    } finally {
+      busy = true;
+      keep.length && MS.ops.select(keep);
+      busy = false;
+    }
     objs.forEach(o => {
       delete o.__linkId;
     });
-    const rec = { id: 's' + Date.now().toString(36), name: info.name, projectId: pid(), projectName: S.doc.name || 'Untitled design', thumb, objects: objs, x: x0, y: y0, w, h, t: Date.now() };
+    const rec = {
+      id: 's' + Date.now().toString(36),
+      name: info.name,
+      projectId: pid(),
+      projectName: S.doc.name || 'Untitled design',
+      thumb,
+      objects: objs,
+      x: bb.x,
+      y: bb.y,
+      w: bb.w,
+      h: bb.h,
+      page: { w: S.doc.wPx, h: S.doc.hPx },
+      t: Date.now(),
+    };
     await dbPut(rec);
     const put = await MS.saveQuiet(
       new Blob([JSON.stringify({ type: 'merch-studio-group', v: 1, ...rec })], { type: 'application/json' }),
@@ -25491,25 +25925,110 @@ void main(){
     );
     renderLibrary();
   }
+  // effects / warps / animation that belong to a Ctrl+G group itself - such a group stays whole when it comes back
+  const anyOn = v => !!v && (typeof v !== 'object' || Object.values(v).some(anyOn));
+  const plainGroup = g =>
+    g.type === 'group' &&
+    !g._isCurvedText &&
+    !g._warp &&
+    !g._layout &&
+    !g.__kind &&
+    !g.__animId &&
+    !g.clipPath &&
+    !g.shadow &&
+    !anyOn(g.__fx) &&
+    (g.opacity === undefined || g.opacity === 1) &&
+    (!g.globalCompositeOperation || g.globalCompositeOperation === 'source-over');
+  // open plain Ctrl+G groups back into their separate elements so every one can be edited on its own
+  function unpack(list) {
+    const out = [];
+    list.forEach(o => {
+      if (plainGroup(o) && o._objects && o._objects.length) {
+        const kids = o._objects.slice();
+        o._restoreObjectsState(); // children get the group's move / scale / turn and become free elements
+        kids.forEach(k => {
+          k.group = undefined;
+          if (!k.name && o.name) k.name = o.name + ' part';
+        });
+        out.push(...unpack(kids));
+      } else out.push(o);
+    });
+    return out;
+  }
   async function insertSaved(rec) {
     const c = cv();
-    const objs = await new Promise(res => fabric.util.enlivenObjects(JSON.parse(JSON.stringify(rec.objects)), res));
-    const dx = S.doc.wPx / 2 - (rec.x + rec.w / 2),
-      dy = S.doc.hPx / 2 - (rec.y + rec.h / 2);
+    let objs = await new Promise(res => fabric.util.enlivenObjects(JSON.parse(JSON.stringify(rec.objects)), res));
+    if (!objs.length) {
+      toast('That saved group is empty.', 3500, 'err');
+      return;
+    }
+    objs = unpack(objs);
+    // place it: where it was saved if it fits this page, otherwise centred (and shrunk to fit if it is bigger than the page).
+    // The box is measured from the objects themselves, so files saved by older versions (with a wrong box) land right too.
+    const W = S.doc.wPx,
+      H = S.doc.hPx,
+      bb = absBounds(objs),
+      fits = bb.x >= -1 && bb.y >= -1 && bb.x + bb.w <= W + 1 && bb.y + bb.h <= H + 1;
+    if (!fits) {
+      const k = Math.min(1, (0.9 * W) / bb.w, (0.9 * H) / bb.h),
+        T = [k, 0, 0, k, W / 2 - k * (bb.x + bb.w / 2), H / 2 - k * (bb.y + bb.h / 2)];
+      objs.forEach(o => fabric.util.addTransformToObject(o, T));
+      if (k < 0.999) toast('“' + rec.name + '” was bigger than this page, so it was scaled to fit.', 4000);
+    }
     const id = 'g' + Date.now().toString(36) + seq++;
     objs.forEach(o => {
-      o.set({ left: o.left + dx, top: o.top + dy });
       o.setCoords();
-      o.__linkId = id;
-      o.name = o.name || MS.nextName('group');
+      if (objs.length > 1) o.__linkId = id;
+      else delete o.__linkId;
+      o.name = o.name || MS.nextName(o.type === 'group' ? 'group' : o.type);
       c.add(o);
     });
-    S.links[id] = { locked: true, name: rec.name };
+    if (objs.length > 1) S.links[id] = { locked: true, name: rec.name };
     busy = true;
     MS.ops.select(objs);
     busy = false;
     MS.commit('Insert saved group');
+    MS.emit('layers');
     render();
+    if (objs.length > 1)
+      toast(
+        '“' + rec.name + '” added: ' + objs.length + ' separate elements, locked together. Double-click one to edit it on its own.',
+        5000
+      );
+  }
+  // double-click an element of a locked group: select just that element (a second double-click edits text)
+  function pickOne(opt) {
+    if (S.tool !== 'move' || !opt.target || opt.target.type !== 'activeSelection') return;
+    const p = cv().getPointer(opt.e),
+      pt = new fabric.Point(p.x, p.y),
+      inSel = opt.target.getObjects();
+    if (!inSel.length || !inSel.every(o => o.__linkId && o.__linkId === inSel[0].__linkId)) return;
+    let hit = null;
+    for (let i = inSel.length - 1; i >= 0 && !hit; i--) {
+      const o = inSel[i];
+      if (o.visible !== false && o.containsPoint(pt, null, true)) hit = o;
+    }
+    if (!hit) {
+      // containsPoint works on the element's box; fall back to the topmost element whose page box holds the point
+      const order = cv().getObjects();
+      inSel
+        .slice()
+        .sort((a, b) => order.indexOf(b) - order.indexOf(a))
+        .some(o => {
+          const b = absBounds([o]);
+          if (pt.x >= b.x && pt.x <= b.x + b.w && pt.y >= b.y && pt.y <= b.y + b.h) hit = o;
+          return !!hit;
+        });
+    }
+    if (!hit) return;
+    busy = true;
+    cv().discardActiveObject(); // fires selection:cleared, which forgets any earlier pick - so set the new one after it
+    solo = hit;
+    cv().setActiveObject(hit);
+    busy = false;
+    cv().requestRenderAll();
+    MS.emit('selection');
+    toast('Editing “' + (hit.name || hit.type) + '” on its own. Click elsewhere, then on it again, to move the whole group.', 3000);
   }
   // groups that live as files (MERCH\\groups, or the remembered folder\\groups) merged with ones kept in this browser
   async function folderGroups() {
@@ -25545,7 +26064,8 @@ void main(){
     if (mv) mv.style.display = canFile && local.some(r => !seen.has(r.id)) ? '' : 'none';
     $('#grpLibCount').textContent = recs.length || '';
     if (!recs.length) {
-      box.innerHTML = '<div class="hint" style="padding:8px 10px">Nothing saved in this project yet — click the <b>save</b> icon on a group above.</div>';
+      box.innerHTML =
+        '<div class="hint" style="padding:8px 10px">Nothing saved in this project yet — click the <b>save</b> icon on a group above.</div>';
       return;
     }
     box.innerHTML = '';
@@ -25699,7 +26219,7 @@ void main(){
     p.id = 'leftPanel';
     p.innerHTML = `<div class="lp-h"><button class="ib" id="lpToggle" data-tip="Show / hide the Groups panel">${MS.icon('group')}</button><b>Groups</b><span class="layer-badge" id="grpCount"></span><button class="btn sm" id="lpMenuBtn" data-tip="All saved groups, by project">Saved ▾</button></div>
     <div class="lp-body"><div class="lp-sec"><div id="grpList"></div></div>
-    <div class="lp-sec"><div class="lp-title">${MS.icon('save')}<span>Assets &amp; saved groups</span><span class="layer-badge" id="grpLibCount"></span></div><div class="lp-actions"><button class="btn sm" id="grpSaveSel" data-tip="Save the selected item(s) to assets">${MS.icon('plus')}<span>Save selection</span></button><button class="btn sm" id="grpFolder" data-tip="Browse saved files / pick a folder">${MS.icon('folder')}<span>Browse</span></button><button class="btn sm" id="grpImport" data-tip="Add a group file">${MS.icon('import')}<span>Import</span></button></div><div class="r" style="padding:0 10px 6px"><button class="btn sm block" id="grpToFolder" style="display:none" data-tip="Copy groups kept only in this browser into the groups folder">Copy into folder</button></div><div id="grpLib"></div></div>
+    <div class="lp-sec"><div class="lp-title">${MS.icon('save')}<span>Assets &amp; saved groups</span><span class="layer-badge" id="grpLibCount"></span></div><div class="lp-actions"><button class="btn sm" id="grpSaveSel" data-tip="Save the selected item(s) to assets">${MS.icon('plus')}<span>Save selection</span></button><button class="btn sm" id="grpFolder" data-tip="Open the saved groups folder: click any group to load it as separate, editable elements">${MS.icon('folder')}<span>Open folder</span></button><button class="btn sm" id="grpImport" data-tip="Add a group file">${MS.icon('import')}<span>Import</span></button></div><div class="r" style="padding:0 10px 6px"><button class="btn sm block" id="grpToFolder" style="display:none" data-tip="Copy groups kept only in this browser into the groups folder">Copy into folder</button></div><div id="grpLib"></div></div>
     <div class="hint" style="padding:8px 10px">Lock ON: the group moves, rotates and scales as one and keeps its layout. Lock OFF: edit items on their own. Hold <kbd>Alt</kbd> while clicking to pick one item inside a locked group.</div></div>
     <input type="file" id="grpFile" accept=".json" hidden>`;
     main.insertBefore(p, tool.nextSibling);
@@ -25719,6 +26239,8 @@ void main(){
       e.target.value = '';
     };
     MS.on('selection', onSelection);
+    cv().on('mouse:dblclick', pickOne);
+    cv().on('selection:cleared', () => (solo = null)); // clicking empty space ends the single-element pick
     MS.on('layers', scheduleRender);
     MS.on('history', scheduleRender);
     document.addEventListener('keydown', e => {
@@ -26906,8 +27428,8 @@ void main(){
     if (P.store) return P.store.write(JOB_DIR, name, blob);
     return (await MS.saveFile(blob, name)).replace(/^saved (to |as )?/, '');
   }
-  async function saveAll() {
-    if (!P) return;
+  // every page as one .master.json (used by Save project and by File > Save as)
+  function bundle() {
     capture();
     const data = {
       type: TYPE,
@@ -26917,8 +27439,13 @@ void main(){
       cur: P.cur,
       pages: P.pages.map(p => ({ id: p.id, name: p.name, thumb: p.thumb, payload: p.payload })),
     };
+    return { blob: new Blob([JSON.stringify(data)], { type: 'application/json' }), name: jobFile(P.name) };
+  }
+  async function saveAll() {
+    if (!P) return;
+    const b = bundle();
     try {
-      const where = await put(jobFile(P.name), new Blob([JSON.stringify(data)], { type: 'application/json' }));
+      const where = await put(b.name, b.blob);
       S.dirty = false;
       toast(`“${P.name}” saved: all ${P.pages.length} page${P.pages.length === 1 ? '' : 's'} (${where}).`, 6000);
     } catch (e) {
@@ -27177,6 +27704,7 @@ void main(){
     end,
     saveAll,
     savePage,
+    bundle,
     gallery,
   };
 })();
@@ -33003,6 +33531,8 @@ ${hist ? 'CONVERSATION SO FAR:\n' + hist + '\n\n' : ''}USER: ${userText}`;
         'Fill and Stroke each have a colour, None, and width.',
         '"Gradient / pattern…" opens fades and 50 patterns for the selection.',
         'Gradients run across the whole word on warped text.',
+        'Metallic colours: 28 metals (gold, rose gold, silver, chrome, platinum, bronze, copper, gunmetal, coloured metals…) or turn ANY colour into metal.',
+        'Metals come Polished (mirror), Brushed or Satin, on the fill, the outline or both. Set the light direction and the shine.',
       ],
       steps: [
         {
@@ -33019,6 +33549,13 @@ ${hist ? 'CONVERSATION SO FAR:\n' + hist + '\n\n' : ''}USER: ${userText}`;
           sel: '#btnMoreFills',
           title: 'Gradients and patterns',
           text: 'Opens the Background page in "selected objects" mode: choose a fade (up to 6 colours, any angle) or a pattern and apply it to the selection.',
+          place: 'left',
+          before: sampleShape,
+        },
+        {
+          sel: '#propMetal',
+          title: 'Metallic colours',
+          text: 'Click a metal to put it on the selected shapes and text. Choose Polished, Brushed or Satin and Fill, Outline or Both first. "Any colour" turns your own colour into metal. With several things selected, one shine runs across them all.',
           place: 'left',
           before: sampleShape,
         },
@@ -33249,7 +33786,7 @@ ${hist ? 'CONVERSATION SO FAR:\n' + hist + '\n\n' : ''}USER: ${userText}`;
         {
           sel: '#grpFolder',
           title: 'Saved groups',
-          text: 'The save icon on a group keeps it in your library. This folder button browses and opens saved files, including your saved groups.',
+          text: 'The save icon on a group keeps it in MERCH\\groups. “Open folder” shows every saved group: click one to load it back as separate elements you can edit one by one.',
           place: 'right',
           before: () => {
             const p = $('#leftPanel');
@@ -33265,6 +33802,7 @@ ${hist ? 'CONVERSATION SO FAR:\n' + hist + '\n\n' : ''}USER: ${userText}`;
       sum: 'Projects, exports and groups — and a browser for loading them back in.',
       bullets: [
         'Save keeps an editable project; Export makes a picture.',
+        'Save as always asks for a file name and where to put it. After that, Save (Ctrl+S) updates that same file.',
         'File ▸ Open from saved files shows thumbnails of everything you saved.',
         'File ▸ Client consultation builds a personal slideshow + feedback form to email to a customer.',
         'File ▸ New master project makes a folder per client and opens it with pages — see Master projects.',
@@ -33281,6 +33819,11 @@ ${hist ? 'CONVERSATION SO FAR:\n' + hist + '\n\n' : ''}USER: ${userText}`;
           sel: '#menus',
           title: 'Open from saved files',
           text: 'File ▸ Open from saved files… (Ctrl+Shift+O) lists your logos, ads and groups with thumbnails. Click one to open it. "Browse another folder…" reaches anywhere, like Downloads.',
+        },
+        {
+          sel: '#btnSaveAs',
+          title: 'Save as',
+          text: 'Save as (Ctrl+Shift+S) always opens the “Save as” box so you choose the name and the folder. Save then keeps updating that file. (Firefox and Safari can only download, so they ask for the name.)',
         },
         { sel: '#docName', title: 'Name it', text: 'The name here becomes the default file name for saves and exports.' },
       ],
@@ -33463,6 +34006,9 @@ ${hist ? 'CONVERSATION SO FAR:\n' + hist + '\n\n' : ''}USER: ${userText}`;
       bullets: [
         'Select anything and save it from the Groups panel. It is stored in MERCH\\groups and in this browser.',
         'Insert a saved item any time, download it as a file, or load a file someone sent you.',
+        '“Open folder” in the Groups panel shows every saved group. A loaded group comes back where it was, as separate elements locked together.',
+        'Double-click one element of a locked group to edit it on its own (Alt+click works too). Click the padlock to free them all.',
+        'Groups made with Ctrl+G are opened back into their separate elements when they load.',
       ],
       steps: [
         {
@@ -35564,6 +36110,7 @@ ${hist ? 'CONVERSATION SO FAR:\n' + hist + '\n\n' : ''}USER: ${userText}`;
       'initTrace',
       'initCompat',
       'initGroups',
+      'initMetal',
       'initAnim',
       'initHelp',
       'initFx',

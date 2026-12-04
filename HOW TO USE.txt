@@ -58,6 +58,8 @@ EXPORT  (Ctrl+E)
   quality, background, and an optional "keep the file under X KB/MB" limit - the app lowers
   quality (then size) until it fits.  The estimated file size updates as you change things.
   Save > Project (Ctrl+S) keeps every layer editable.
+  Save as (Ctrl+Shift+S) ALWAYS asks for a file name and where to put it (in Chrome / Edge).
+  After that, Save (Ctrl+S) updates that same file until you open or start another design.
 
 PAGES  (every design)
   The bar above the canvas shows "Page 1 of 1". New page > Blank page adds an empty page the
@@ -106,8 +108,21 @@ GROUPS PANEL (left)
   Drag a box round, or Shift-click, several things and they appear in the Groups panel,
   LOCKED by default: the group moves, rotates and scales as one and keeps its layout.
   Click the padlock to release it (items can then be edited one by one); Alt-click picks one
-  item inside a locked group. Each group has a SAVE icon: it goes into "Saved groups" where
-  you can insert it again any time, download it as a file, or load a group file.
+  item inside a locked group. Each group has a SAVE icon: it goes into "Saved groups" (and the
+  MERCH\groups folder) where you can insert it again any time, download it as a file, or load a group file.
+  "Open folder" shows every saved group - click one to load it. It comes back where it was saved
+  (centred and shrunk to fit if it is bigger than the page) as SEPARATE elements locked together.
+  Double-click one element to edit it on its own; click away and back to move the whole group again.
+  Groups made with Ctrl+G are opened back into their separate elements when they load.
+
+METALLIC COLOURS (Design tab > Metallic colours)
+  28 metals: gold, yellow gold, rose gold, white gold, silver, chrome, platinum, steel, titanium,
+  gunmetal, black chrome, bronze, copper, brass and coloured metals (red, candy apple, orange, lime,
+  green, emerald, teal, ice blue, blue, navy, purple, violet, pink, magenta). "Any colour" + Make metal
+  turns your own colour into metal. Style: Polished (mirror / chrome), Brushed or Satin.
+  Apply to: Fill, Outline or Both. Light = direction of the light, Shine = contrast.
+  With several things selected, one shine runs across them all (untick for one per item).
+  Metals are gradients, so they save, undo and export to PNG, SVG and PDF.
 
 COLOUR FADES (Fill tab)
   Drag the handle on the direction dial (or press an arrow) to aim the fade - Shift snaps 15 deg.

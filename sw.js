@@ -1,9 +1,9 @@
 /* Imagination Studio service worker: offline use + safe updates.
    VERSION is stamped by make-download.ps1, so every new build gets its own cache and the browser sees a changed sw.js. */
-const VERSION = '4.32 beta';
+const VERSION = '4.33 beta';
 const CACHE = 'imagination-' + VERSION;
 const AI_CACHE = 'ai-cutout-isnet-1'; // change the number only when the files in ai/ change
-const SHELL = ['./', 'index.html', 'manifest.webmanifest', 'css/studio.css', 'fonts/fonts.css', 'assets/logo-mark.png', 'assets/logo-full.png', 'assets/consult-pack.html', 'assets/icons/icon-192.png', 'assets/icons/icon-512.png', 'app.js?v=4.32-beta'];
+const SHELL = ['./', 'index.html', 'manifest.webmanifest', 'css/studio.css', 'fonts/fonts.css', 'assets/logo-mark.png', 'assets/logo-full.png', 'assets/consult-pack.html', 'assets/icons/icon-192.png', 'assets/icons/icon-512.png', 'app.js?v=4.33-beta'];
 
 self.addEventListener('install', e => {
   // fetch fresh copies (bypass the browser HTTP cache) and keep them; the new worker WAITS until the user accepts the update.

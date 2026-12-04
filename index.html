@@ -11,7 +11,7 @@
 <link rel="icon" type="image/png" href="assets/icons/icon-192.png">
 <link rel="apple-touch-icon" href="assets/icons/icon-192.png">
 <link rel="stylesheet" href="css/studio.css">
-<script src="app.js?v=4.32-beta" defer></script>
+<script src="app.js?v=4.33-beta" defer></script>
 </head>
 <body data-ws="logo">
 
@@ -182,6 +182,20 @@
                   <div class="r"><label>Line join</label>
                     <div class="seg grow" id="strokeJoinSeg"><button data-v="miter" class="active">Sharp</button><button data-v="round">Round</button><button data-v="bevel">Bevel</button></div>
                   </div>
+                </div>
+              </div>
+
+              <div class="sect" id="propMetal" data-sect="metal">
+                <div class="sect-h"><i data-i="chevd" class="car"></i>Metallic colours</div>
+                <div class="sect-b">
+                  <div class="metal-grid" id="metalGrid"></div>
+                  <div class="r"><label>Any colour</label><span class="swatch-in"><input type="color" id="metalTint" value="#3a7bd5"></span><button class="metal-sw" id="metalTintPrev" data-tip="Turn this colour into metal"></button><span class="grow"></span><button class="btn sm" id="metalTintGo">Make metal</button></div>
+                  <div class="r"><label>Style</label><div class="seg grow" id="metalStyle"><button data-v="polished" data-tip="Mirror shine, like chrome">Polished</button><button data-v="brushed" data-tip="Several soft bands, like brushed steel">Brushed</button><button data-v="satin" data-tip="One soft sheen">Satin</button></div></div>
+                  <div class="r"><label>Apply to</label><div class="seg grow" id="metalOn"><button data-v="fill">Fill</button><button data-v="stroke">Outline</button><button data-v="both">Both</button></div></div>
+                  <div class="r"><label>Light</label><input type="range" id="metalAngle" min="0" max="180" value="90" data-tip="Direction the light falls (90° = from above)"></div>
+                  <div class="r"><label>Shine</label><input type="range" id="metalShine" min="20" max="200" value="100" data-tip="Contrast of the highlights and shadows"></div>
+                  <label class="chk mut"><input type="checkbox" id="metalSpan" checked> One shine across the whole selection</label>
+                  <div class="hint">Pick a metal to put it on the selected shapes and text. Set the style first, or click the metal again after changing it.</div>
                 </div>
               </div>
 

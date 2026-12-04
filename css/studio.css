@@ -791,3 +791,9 @@ input[type=email]{background:var(--bg0);border:1px solid var(--line2);border-rad
 .cg-win.empty .cg-b,.cg-win.empty .cg-f,.cg-win.empty .cg-tabs,.cg-win.empty .cg-hist{display:none;}
 .cg-win.empty .cg-empty{display:flex;flex-direction:column;align-items:center;gap:6px;padding:28px 20px;text-align:center;color:var(--mut);}
 .cg-win.empty .cg-empty .ic{width:32px;height:32px;}
+
+/* metallic colours (js/metal.js) */
+.metal-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(26px,1fr));gap:5px;margin-bottom:8px;}
+.metal-sw{aspect-ratio:1;min-width:24px;height:auto;border-radius:50%;border:1px solid var(--line2);cursor:pointer;padding:0;box-shadow:inset 0 0 0 1px rgba(255,255,255,.08),0 1px 2px rgba(0,0,0,.35);transition:transform .08s;}
+.metal-sw:hover{transform:scale(1.12);border-color:var(--acc);}
+#metalTintPrev{width:24px;flex:none;margin-left:6px;}

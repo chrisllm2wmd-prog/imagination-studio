@@ -1,14 +1,13 @@
 {
-  "version": "4.32 beta",
-  "date": "2026-11-28",
+  "version": "4.33 beta",
+  "date": "2026-12-04",
   "notes": [
-    "New: Colour grade & filters for pictures (Picture panel). Pro grading with a live histogram, all updating on the canvas as you drag.",
-    "48 one-click Looks in six sets (Cinematic, Film, Black & white, Vintage, Creative, Fix), previewed on your own picture. Save your own looks too.",
-    "Light and Colour: Auto tone, Auto white balance, exposure, contrast, highlights, shadows, whites, blacks, midtones, temperature, tint, vibrance, saturation, hue, clarity, dehaze and sharpen.",
-    "Colour wheels for shadows, midtones and highlights, an 8-colour HSL mixer, and RGB / Red / Green / Blue curves.",
-    "Effects: vignette, film grain, fade, black & white, colour fringe, posterize and duotone. Import your own 3D .cube LUTs.",
-    "Hold Compare to see the picture before the grade, use Strength to fade it, and Copy / Paste a grade onto other pictures.",
-    "Selecting: the drag box now picks only things fully inside it. Hold Ctrl and drag to draw a box on top of a big shape, so you can group the small items sitting on it.",
-    "Fix: picture adjustments no longer cut off the edges of very large photos."
+    "New: Metallic colours (Design tab). 28 metals: gold, rose gold, white gold, silver, chrome, platinum, steel, titanium, gunmetal, black chrome, bronze, copper, brass and coloured metals.",
+    "Turn ANY colour into metal with \"Any colour\". Choose Polished, Brushed or Satin, put it on the fill, the outline or both, and set the light direction and shine.",
+    "With several things selected, one metal shine runs across them all. Metals export to PNG, SVG and PDF.",
+    "Fix: saved groups now load back exactly where they were saved. Before, they could land in the wrong place or off the page.",
+    "Saved groups load as separate elements you can edit one by one. Double-click an element of a locked group to edit it on its own. Ctrl+G groups are opened back into their parts.",
+    "Groups panel: \"Open folder\" shows every saved group to load. A second save with the same name is now Name-2.msgroup.json.",
+    "Fix: Save as always asks for a file name and where to save it. After that, Save (Ctrl+S) updates that same file."
   ]
 }
